@@ -19,14 +19,18 @@ from src.scoring.layer2_selection import InsiderTransaction
 
 
 def _buy(name: str, days_ago: int) -> InsiderTransaction:
+    """OpenInsider-shaped buy: transaction_type 'P', signed value_usd."""
+    trade_date = date.today() - timedelta(days=days_ago)
     return InsiderTransaction(
+        ticker="MSFT",
+        filing_date=trade_date,
+        date=trade_date,
         insider_name=name,
         role="Director",
-        transaction_type="buy",
-        transaction_date=date.today() - timedelta(days=days_ago),
+        transaction_type="P",
         shares=100,
         price=400.0,
-        value=40_000.0,
+        value_usd=40_000.0,
     )
 
 

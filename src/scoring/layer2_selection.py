@@ -43,14 +43,14 @@ from __future__ import annotations
 import asyncio
 import math
 from datetime import UTC, date, datetime, timedelta
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 import structlog
-from pydantic import BaseModel, Field
 
 from src.config import settings
 from src.scoring.base import LayerScore, PillarScore, Signal
 from src.scoring.filters import TickerFilterInput, apply_filters
+from src.sources.openinsider import InsiderTransaction
 from src.sources.yfinance_src import (
     EarningsHistory,
     EpsTrend,
@@ -59,29 +59,30 @@ from src.sources.yfinance_src import (
 )
 
 if TYPE_CHECKING:
-    # Imported lazily to avoid the circular `openinsider → layer2_selection`
-    # import: `src/sources/openinsider.py` imports `InsiderTransaction` from
-    # this module to type its public API. We only need the source class for
-    # type hints in the aggregator, never at module import time.
     from src.sources.openinsider import OpenInsiderSource
     from src.sources.yfinance_src import YFinanceSource
 
 logger = structlog.get_logger(__name__)
 
 
-# ===== Inputs =====
+# ===== Insider transaction → buy/sell mapping (per OpenInsider trade codes) =====
+#
+# The canonical `InsiderTransaction` lives in `src/sources/openinsider.py`.
+# Its `transaction_type` is the compact code OpenInsider exposes ("P",
+# "S", "S-OE", "A", "F", "D", "G" — see source module docstring). For
+# scoring we collapse those into the buy / sell families per SPEC §6:
+#   - Buy   = open-market purchase ("P")
+#   - Sell  = any "S"-prefixed sale ("S", "S-OE")
+# Awards / tax-withholding / gifts ("A", "F", "G") are NOT scored as
+# either — they're economic non-events for the cluster signal.
 
 
-class InsiderTransaction(BaseModel):
-    """One insider transaction, normalized from OpenInsider / Form 4 scraping."""
+def _is_buy(t: InsiderTransaction) -> bool:
+    return t.transaction_type == "P"
 
-    insider_name: str
-    role: str  # CEO, CFO, Director, 10% Owner, ...
-    transaction_type: Literal["buy", "sell"]
-    transaction_date: date
-    shares: int = Field(ge=0)
-    price: float = Field(ge=0)
-    value: float = Field(ge=0)  # shares * price, magnitude only
+
+def _is_sell(t: InsiderTransaction) -> bool:
+    return t.transaction_type.startswith("S")
 
 
 # ===== Signal weights inside the smart_money pillar (SPEC §6) =====
@@ -112,10 +113,10 @@ def _insider_cluster_score(
     Counts distinct insiders within the 90-day lookback ending at `as_of`.
     """
     window_start = as_of - timedelta(days=INSIDER_LOOKBACK_DAYS)
-    in_window = [t for t in transactions if window_start <= t.transaction_date <= as_of]
+    in_window = [t for t in transactions if window_start <= t.date <= as_of]
 
-    distinct_buyers = {t.insider_name for t in in_window if t.transaction_type == "buy"}
-    distinct_sellers = {t.insider_name for t in in_window if t.transaction_type == "sell"}
+    distinct_buyers = {t.insider_name for t in in_window if _is_buy(t)}
+    distinct_sellers = {t.insider_name for t in in_window if _is_sell(t)}
     n_buyers = len(distinct_buyers)
     n_sellers = len(distinct_sellers)
 
@@ -641,17 +642,18 @@ def _sma_weekly(history: PriceHistory, n: int) -> float | None:
 def _insider_net_value_30d(
     transactions: list[InsiderTransaction], as_of: date
 ) -> float:
-    """Net insider $-flow in the last 30d (buys positive, sells negative)."""
+    """Net insider $-flow in the last 30d (buys positive, sells negative).
+
+    `value_usd` is already signed by the OpenInsider parser, so the net
+    flow is just the sum across the window for the trade types that
+    actually move money (buys/sells — awards and tax events are skipped).
+    """
     window_start = as_of - timedelta(days=LAYER2_INSIDER_LOOKBACK_30D)
-    net = 0.0
-    for t in transactions:
-        if not (window_start <= t.transaction_date <= as_of):
-            continue
-        if t.transaction_type == "buy":
-            net += t.value
-        else:
-            net -= t.value
-    return net
+    return sum(
+        t.value_usd
+        for t in transactions
+        if window_start <= t.date <= as_of and (_is_buy(t) or _is_sell(t))
+    )
 
 
 async def _build_filter_input(

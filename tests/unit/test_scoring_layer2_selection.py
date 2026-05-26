@@ -28,26 +28,34 @@ TODAY = NOW.date()
 
 
 def _buy(name: str, days_ago: int, *, value: float = 50_000.0) -> InsiderTransaction:
+    """OpenInsider "P" = Purchase. `value_usd` is signed (positive for buys)."""
+    trade_date = TODAY - timedelta(days=days_ago)
     return InsiderTransaction(
+        ticker="MSFT",
+        filing_date=trade_date,
+        date=trade_date,
         insider_name=name,
         role="Director",
-        transaction_type="buy",
-        transaction_date=TODAY - timedelta(days=days_ago),
+        transaction_type="P",
         shares=100,
         price=value / 100,
-        value=value,
+        value_usd=value,
     )
 
 
 def _sell(name: str, days_ago: int, *, value: float = 50_000.0) -> InsiderTransaction:
+    """OpenInsider "S" = Sale. `value_usd` is signed (negative for sells)."""
+    trade_date = TODAY - timedelta(days=days_ago)
     return InsiderTransaction(
+        ticker="MSFT",
+        filing_date=trade_date,
+        date=trade_date,
         insider_name=name,
         role="Officer",
-        transaction_type="sell",
-        transaction_date=TODAY - timedelta(days=days_ago),
-        shares=100,
+        transaction_type="S",
+        shares=-100,
         price=value / 100,
-        value=value,
+        value_usd=-value,
     )
 
 
@@ -222,16 +230,17 @@ def test_pillar_has_four_signals_with_correct_weights() -> None:
 # ===== Model validation =====
 
 
-def test_insider_transaction_rejects_invalid_type() -> None:
+def test_insider_transaction_requires_core_fields() -> None:
+    """`transaction_type` is `str` now (OpenInsider compact codes), so any
+    string is valid at the schema level — semantic validity is the parser's
+    job. We still validate that the core fields are required.
+    """
     with pytest.raises(ValueError):
-        InsiderTransaction(
+        InsiderTransaction(  # type: ignore[call-arg]
             insider_name="A",
             role="X",
-            transaction_type="hodl",  # type: ignore[arg-type]
-            transaction_date=date(2026, 1, 1),
-            shares=1,
-            price=1.0,
-            value=1.0,
+            transaction_type="P",
+            # missing ticker, filing_date, date, shares, price, value_usd
         )
 
 
