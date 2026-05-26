@@ -24,6 +24,7 @@ dependencies = [
 
     # HTTP
     "httpx>=0.28",
+    "selectolax>=0.3.21",  # fast C-based HTML parser (OpenInsider scraping)
 
     # Data
     "polars>=1.18",
@@ -115,6 +116,7 @@ module = [
     "pandas_ta.*",
     "diskcache.*",
     "apscheduler.*",
+    "selectolax.*",
 ]
 ignore_missing_imports = true
 
