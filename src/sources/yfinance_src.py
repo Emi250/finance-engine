@@ -101,6 +101,61 @@ class EarningsCalendar(BaseModel):
         return min(upcoming, key=lambda e: e.date) if upcoming else None
 
 
+class EpsTrend(BaseModel):
+    """Consensus EPS estimate evolution from yfinance `Ticker.eps_trend`.
+
+    We only keep the current-quarter (0q) row of the upstream DataFrame —
+    that's what the earnings_momentum pillar (SPEC §6) compares to spot
+    upward / downward consensus revisions over the last 90 days.
+    """
+
+    ticker: str
+    current_q_estimate: float | None = None
+    current_q_estimate_90d_ago: float | None = None
+
+
+class EarningsSurprise(BaseModel):
+    """One reported quarter — actual vs. analyst estimate at the time."""
+
+    quarter_date: date
+    eps_actual: float | None = None
+    eps_estimate: float | None = None
+    surprise_pct: float | None = None
+
+
+class EarningsHistory(BaseModel):
+    """List of reported quarters, most recent first."""
+
+    ticker: str
+    quarters: list[EarningsSurprise]
+
+    @property
+    def latest(self) -> EarningsSurprise | None:
+        return self.quarters[0] if self.quarters else None
+
+
+class QuarterlyRevenue(BaseModel):
+    """Quarterly total revenue from yfinance `Ticker.quarterly_financials`.
+
+    `quarters` is `(quarter_end_date, revenue)` ordered newest first. YoY
+    growth needs Q0 and Q-4 so at least 5 quarters of history; younger names
+    (NU, VIST) will return `None` for `yoy_growth_pct`.
+    """
+
+    ticker: str
+    quarters: list[tuple[date, float]]
+
+    @property
+    def yoy_growth_pct(self) -> float | None:
+        if len(self.quarters) < 5:
+            return None
+        latest_rev = self.quarters[0][1]
+        year_ago_rev = self.quarters[4][1]
+        if year_ago_rev == 0:
+            return None
+        return (latest_rev - year_ago_rev) / abs(year_ago_rev) * 100
+
+
 class CompanyInfo(BaseModel):
     ticker: str
     long_name: str | None = None
@@ -211,9 +266,7 @@ class YFinanceSource(AbstractSource):
         Intraday intervals default to 60s cache TTL per SPEC §10.
         """
         key = (
-            self._cache_key("history", {"t": ticker, "p": period, "i": interval})
-            if cache
-            else None
+            self._cache_key("history", {"t": ticker, "p": period, "i": interval}) if cache else None
         )
         ttl = cache_ttl
         if ttl is None and interval in ("1m", "5m", "15m", "30m", "1h"):
@@ -228,9 +281,7 @@ class YFinanceSource(AbstractSource):
             period,
             interval,
         )
-        return PriceHistory(
-            ticker=ticker, interval=interval, points=[PricePoint(**r) for r in raw]
-        )
+        return PriceHistory(ticker=ticker, interval=interval, points=[PricePoint(**r) for r in raw])
 
     @staticmethod
     def _raw_history(ticker: str, period: str, interval: str) -> list[dict[str, Any]]:
@@ -256,9 +307,7 @@ class YFinanceSource(AbstractSource):
 
     # ===== Options =====
 
-    async def fetch_option_expirations(
-        self, ticker: str, *, cache: bool = True
-    ) -> list[date]:
+    async def fetch_option_expirations(self, ticker: str, *, cache: bool = True) -> list[date]:
         key = self._cache_key("expirations", {"t": ticker}) if cache else None
         raw = await self._run_blocking(
             f"options({ticker})", key, None, self._raw_expirations, ticker
@@ -277,9 +326,7 @@ class YFinanceSource(AbstractSource):
         cache: bool = True,
     ) -> OptionChain:
         key = (
-            self._cache_key("chain", {"t": ticker, "e": expiration.isoformat()})
-            if cache
-            else None
+            self._cache_key("chain", {"t": ticker, "e": expiration.isoformat()}) if cache else None
         )
         raw = await self._run_blocking(
             f"chain({ticker},{expiration})",
@@ -343,9 +390,7 @@ class YFinanceSource(AbstractSource):
             ticker,
             limit,
         )
-        return EarningsCalendar(
-            ticker=ticker, events=[EarningsEvent(**e) for e in raw]
-        )
+        return EarningsCalendar(ticker=ticker, events=[EarningsEvent(**e) for e in raw])
 
     @staticmethod
     def _raw_earnings_dates(ticker: str, limit: int) -> list[dict[str, Any]]:
@@ -368,13 +413,155 @@ class YFinanceSource(AbstractSource):
             )
         return rows
 
+    # ===== EPS trend (consensus revisions) =====
+
+    async def fetch_eps_trend(self, ticker: str, *, cache: bool = True) -> EpsTrend:
+        """Fetch `Ticker.eps_trend` and extract the current-quarter (0q) row.
+
+        Yahoo's table is small (4 rows × 5 columns) so we don't bother with a
+        rich Pydantic representation — only the two values the
+        `eps_revisions_pct_90d` signal compares are kept.
+        """
+        key = self._cache_key("eps_trend", {"t": ticker}) if cache else None
+        raw = await self._run_blocking(
+            f"eps_trend({ticker})",
+            key,
+            6 * 60 * 60,  # SPEC §10: earnings-related data 6h
+            self._raw_eps_trend,
+            ticker,
+        )
+        return EpsTrend(
+            ticker=ticker,
+            current_q_estimate=raw.get("current_q_estimate"),
+            current_q_estimate_90d_ago=raw.get("current_q_estimate_90d_ago"),
+        )
+
+    @staticmethod
+    def _raw_eps_trend(ticker: str) -> dict[str, float | None]:
+        df = yf.Ticker(ticker).eps_trend
+        if df is None or df.empty or "0q" not in df.index:
+            return {"current_q_estimate": None, "current_q_estimate_90d_ago": None}
+        row = df.loc["0q"]
+        return {
+            "current_q_estimate": _float_or_none(row.get("current")),
+            "current_q_estimate_90d_ago": _float_or_none(row.get("90daysAgo")),
+        }
+
+    # ===== Earnings history (beats / misses) =====
+
+    async def fetch_earnings_history(self, ticker: str, *, cache: bool = True) -> EarningsHistory:
+        """Fetch reported-quarter actuals vs. estimates from `earnings_history`.
+
+        Newest quarter is first. yfinance occasionally omits the
+        `surprisePercent` column — we recompute from actual/estimate when it
+        is missing so the downstream scorer doesn't have to.
+        """
+        key = self._cache_key("earnings_history", {"t": ticker}) if cache else None
+        raw = await self._run_blocking(
+            f"earnings_history({ticker})",
+            key,
+            6 * 60 * 60,
+            self._raw_earnings_history,
+            ticker,
+        )
+        return EarningsHistory(
+            ticker=ticker,
+            quarters=[EarningsSurprise(**q) for q in raw],
+        )
+
+    @staticmethod
+    def _raw_earnings_history(ticker: str) -> list[dict[str, Any]]:
+        df = yf.Ticker(ticker).earnings_history
+        if df is None or df.empty:
+            return []
+        # Index is the quarter timestamp; reset to a column.
+        df = df.reset_index()
+        # The reset_index column is whatever the original index name was —
+        # commonly "quarter" or "Quarter".
+        date_col = next(
+            (c for c in df.columns if str(c).lower() in {"quarter", "index", "date"}),
+            df.columns[0],
+        )
+        # Sort newest first (yfinance is usually oldest-first).
+        df = df.sort_values(date_col, ascending=False)
+        rows: list[dict[str, Any]] = []
+        for r in df.to_dict("records"):
+            d = r[date_col]
+            if hasattr(d, "date"):
+                qd = d.date()
+            elif isinstance(d, date):
+                qd = d
+            else:
+                continue  # skip malformed row
+            actual = _float_or_none(r.get("epsActual"))
+            estimate = _float_or_none(r.get("epsEstimate"))
+            raw_pct = _float_or_none(r.get("surprisePercent"))
+            # yfinance's `earnings_history.surprisePercent` is the decimal
+            # fraction ((actual - estimate) / estimate), e.g. 0.0522 = 5.22%.
+            # We standardize to percentage (5.22) here so downstream scorers
+            # can use natural thresholds (>5%, etc).
+            if raw_pct is not None:
+                surprise_pct = raw_pct * 100.0
+            elif actual is not None and estimate is not None and estimate != 0:
+                surprise_pct = (actual - estimate) / abs(estimate) * 100.0
+            else:
+                surprise_pct = None
+            rows.append(
+                {
+                    "quarter_date": qd,
+                    "eps_actual": actual,
+                    "eps_estimate": estimate,
+                    "surprise_pct": surprise_pct,
+                }
+            )
+        return rows
+
+    # ===== Quarterly revenue (YoY) =====
+
+    async def fetch_quarterly_revenue(self, ticker: str, *, cache: bool = True) -> QuarterlyRevenue:
+        """Pull `Total Revenue` from yfinance `quarterly_financials`.
+
+        Yahoo orders columns newest-first; we preserve that. ETFs return an
+        empty DataFrame, so does any ticker whose financials Yahoo doesn't
+        serve — caller gets `quarters=[]` and `yoy_growth_pct=None`.
+        """
+        key = self._cache_key("quarterly_revenue", {"t": ticker}) if cache else None
+        raw = await self._run_blocking(
+            f"quarterly_revenue({ticker})",
+            key,
+            6 * 60 * 60,
+            self._raw_quarterly_revenue,
+            ticker,
+        )
+        quarters: list[tuple[date, float]] = [(date.fromisoformat(d), v) for d, v in raw]
+        return QuarterlyRevenue(ticker=ticker, quarters=quarters)
+
+    @staticmethod
+    def _raw_quarterly_revenue(ticker: str) -> list[tuple[str, float]]:
+        df = yf.Ticker(ticker).quarterly_financials
+        if df is None or df.empty or "Total Revenue" not in df.index:
+            return []
+        row = df.loc["Total Revenue"]
+        # Columns are pd.Timestamp; sort newest first.
+        items = sorted(
+            row.items(),
+            key=lambda kv: kv[0],
+            reverse=True,
+        )
+        out: list[tuple[str, float]] = []
+        for col, val in items:
+            v = _float_or_none(val)
+            if v is None:
+                continue
+            d = col.date() if hasattr(col, "date") else col
+            out.append((d.isoformat(), v))
+        return out
+
     # ===== Company info =====
 
     async def fetch_company_info(self, ticker: str, *, cache: bool = True) -> CompanyInfo:
         key = self._cache_key("info", {"t": ticker}) if cache else None
-        raw = await self._run_blocking(
-            f"info({ticker})", key, 24 * 60 * 60, self._raw_info, ticker
-        )
+        raw = await self._run_blocking(f"info({ticker})", key, 24 * 60 * 60, self._raw_info, ticker)
         return CompanyInfo(
             ticker=ticker,
             long_name=raw.get("longName"),
@@ -402,6 +589,4 @@ class YFinanceSource(AbstractSource):
 
     async def fetch_dxy(self, *, cache: bool = True) -> PriceHistory:
         """DXY (DX-Y.NYB) — SPEC §5 Layer 1 macro signal (for SMA200 trend calc)."""
-        return await self.fetch_history(
-            "DX-Y.NYB", period="1y", interval="1d", cache=cache
-        )
+        return await self.fetch_history("DX-Y.NYB", period="1y", interval="1d", cache=cache)

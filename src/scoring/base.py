@@ -57,39 +57,56 @@ class Signal(BaseModel):
     """A single normalized signal contributing to a pillar."""
 
     name: str
-    value: float                          # raw, unscaled value (bp / pct / ratio / ...)
-    score: float = Field(ge=-2, le=2)     # normalized to SPEC's -2..+2 scale
-    weight: float                         # weight inside the pillar
-    source: str                           # e.g. "fred:T10Y2Y" or "yfinance:^VIX"
+    value: float  # raw, unscaled value (bp / pct / ratio / ...)
+    score: float = Field(ge=-2, le=2)  # normalized to SPEC's -2..+2 scale
+    weight: float  # weight inside the pillar
+    source: str  # e.g. "fred:T10Y2Y" or "yfinance:^VIX"
     timestamp: datetime
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class PillarScore(BaseModel):
-    """Weighted aggregation of `Signal`s within one pillar (e.g. smart_money)."""
+    """Weighted aggregation of `Signal`s within one pillar (e.g. smart_money).
+
+    `metadata` is for pillar-level notes that don't belong to a single signal —
+    e.g. ETFs skip earnings_momentum entirely and surface
+    `{"skipped": True, "reason": "ETF — earnings pillar skipped"}`.
+    """
 
     pillar: str
     score: float = Field(ge=-2, le=2)
     weight: float
     signals: list[Signal]
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class LayerScore(BaseModel):
-    """Layer 1 (macro), 2 (selection), or 3 (timing) aggregate score."""
+    """Layer 1 (macro), 2 (selection), or 3 (timing) aggregate score.
+
+    `score` range is `[-3, 2]`. The lower bound exists for a single sentinel:
+    Layer 2 returns `-3.0` when a ticker is *eliminated* by the SPEC §6
+    filters (mass insider selling, weekly downtrend, etc). Otherwise scores
+    stay in `[-2, 2]` like the rest of the scoring engine.
+
+    `metadata` carries layer-level annotations: ETF bypass flags, elimination
+    reasons, stub coverage notes. The aggregator (next sprint) reads these
+    to decide whether to involve a layer in the final blended score.
+    """
 
     layer: LayerName
-    score: float = Field(ge=-2, le=2)
-    weight: float                                  # weight in the total score
+    score: float = Field(ge=-3, le=2)
+    weight: float  # weight in the total score
     pillars: list[PillarScore]
-    regime: str | None = None                      # populated only for layer="macro"
+    regime: str | None = None  # populated only for layer="macro"
     computed_at: datetime
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class EntryStep(BaseModel):
     """One tranche of a phased entry plan."""
 
-    pct_of_target: float                           # % of the target position
-    trigger: str                                   # "market_open", "price<=180", ...
+    pct_of_target: float  # % of the target position
+    trigger: str  # "market_open", "price<=180", ...
     conditions: list[str] = Field(default_factory=list)
 
 
@@ -102,9 +119,9 @@ class TimingPlan(BaseModel):
     """
 
     timing_advice: TimingAdvice
-    entries: list[EntryStep]                       # pcts should sum to ~100%
+    entries: list[EntryStep]  # pcts should sum to ~100%
     stop_loss_price: float | None
-    stop_loss_pct: float | None                    # vs blended entry; clamped -25..-8
+    stop_loss_pct: float | None  # vs blended entry; clamped -25..-8
     no_go_conditions: list[str] = Field(default_factory=list)
     upcoming_events: list[str] = Field(default_factory=list)
     narrative: str
@@ -117,11 +134,11 @@ class Decision(BaseModel):
     ticker: str
     timestamp: datetime
     total_score: float = Field(ge=-2, le=2)
-    action: ActionType                             # decided by deterministic scoring
+    action: ActionType  # decided by deterministic scoring
     position_size_pct: float
     layers: list[LayerScore]
-    reasoning_md: str                              # Gemini synthesis output
-    timing_plan: TimingPlan | None                 # only when action ∈ BUY_FAMILY
+    reasoning_md: str  # Gemini synthesis output
+    timing_plan: TimingPlan | None  # only when action ∈ BUY_FAMILY
     confidence: float = Field(ge=0, le=1)
     risk_overrides: list[str] = Field(default_factory=list)
     claude_overrides: list[str] = Field(default_factory=list)

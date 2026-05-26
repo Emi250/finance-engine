@@ -15,10 +15,13 @@ from src.sources.base import SourceError
 from src.sources.yfinance_src import (
     CompanyInfo,
     EarningsCalendar,
+    EarningsHistory,
+    EpsTrend,
     OptionChain,
     OptionContract,
     PriceHistory,
     PricePoint,
+    QuarterlyRevenue,
     YFinanceSource,
 )
 
@@ -248,3 +251,163 @@ async def test_does_not_retry_on_404(yfin: YFinanceSource) -> None:
     ):
         await yfin.fetch_history("AAPL", cache=False)
     assert mock_t.history.call_count == 1  # no retry on 4xx
+
+
+# ===== EPS trend (analyst consensus evolution) =====
+
+
+def _eps_trend_df(current: float, ago_90: float) -> pd.DataFrame:
+    """Build a minimal eps_trend DataFrame. yfinance index = period code."""
+    return pd.DataFrame(
+        {
+            "current": [current, current * 1.05, current * 4, current * 4.3],
+            "7daysAgo": [current - 0.01, 0.0, 0.0, 0.0],
+            "30daysAgo": [(current + ago_90) / 2, 0.0, 0.0, 0.0],
+            "60daysAgo": [(current + ago_90) / 2, 0.0, 0.0, 0.0],
+            "90daysAgo": [ago_90, ago_90 * 1.05, ago_90 * 4, ago_90 * 4.3],
+        },
+        index=["0q", "+1q", "0y", "+1y"],
+    )
+
+
+async def test_fetch_eps_trend_parses_current_quarter(yfin: YFinanceSource) -> None:
+    mock_t = MagicMock()
+    mock_t.eps_trend = _eps_trend_df(current=1.50, ago_90=1.35)
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        trend = await yfin.fetch_eps_trend("MSFT", cache=False)
+
+    assert isinstance(trend, EpsTrend)
+    assert trend.ticker == "MSFT"
+    assert trend.current_q_estimate == pytest.approx(1.50)
+    assert trend.current_q_estimate_90d_ago == pytest.approx(1.35)
+
+
+async def test_fetch_eps_trend_empty_returns_nones(yfin: YFinanceSource) -> None:
+    mock_t = MagicMock()
+    mock_t.eps_trend = pd.DataFrame()
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        trend = await yfin.fetch_eps_trend("BOGUS", cache=False)
+
+    assert trend.current_q_estimate is None
+    assert trend.current_q_estimate_90d_ago is None
+
+
+async def test_fetch_eps_trend_missing_0q_row_returns_nones(yfin: YFinanceSource) -> None:
+    """If yfinance returns rows but no '0q' (current quarter), fall back to None."""
+    df = pd.DataFrame(
+        {"current": [5.80], "90daysAgo": [5.50]},
+        index=["0y"],
+    )
+    mock_t = MagicMock()
+    mock_t.eps_trend = df
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        trend = await yfin.fetch_eps_trend("NU", cache=False)
+
+    assert trend.current_q_estimate is None
+
+
+# ===== Earnings history (beats / misses) =====
+
+
+async def test_fetch_earnings_history_parses_quarters(yfin: YFinanceSource) -> None:
+    """yfinance's `surprisePercent` is the decimal fraction; we normalize to percentage."""
+    df = pd.DataFrame(
+        {
+            "epsActual": [1.65, 1.50, 1.40, 1.20],
+            "epsEstimate": [1.50, 1.55, 1.35, 1.18],
+            "epsDifference": [0.15, -0.05, 0.05, 0.02],
+            "surprisePercent": [0.10, -0.032, 0.037, 0.017],  # decimal, as yfinance returns
+        },
+        index=pd.DatetimeIndex(
+            ["2026-01-25", "2025-10-25", "2025-07-25", "2025-04-25"],
+            name="Quarter",
+        ),
+    )
+    mock_t = MagicMock()
+    mock_t.earnings_history = df
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        history = await yfin.fetch_earnings_history("MSFT", cache=False)
+
+    assert isinstance(history, EarningsHistory)
+    assert history.ticker == "MSFT"
+    assert len(history.quarters) == 4
+    # Most recent first
+    assert history.latest is not None
+    assert history.latest.quarter_date == date(2026, 1, 25)
+    assert history.latest.eps_actual == pytest.approx(1.65)
+    assert history.latest.eps_estimate == pytest.approx(1.50)
+    # 0.10 decimal → 10.0 percent
+    assert history.latest.surprise_pct == pytest.approx(10.0)
+
+
+async def test_fetch_earnings_history_empty(yfin: YFinanceSource) -> None:
+    mock_t = MagicMock()
+    mock_t.earnings_history = pd.DataFrame()
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        history = await yfin.fetch_earnings_history("BOGUS", cache=False)
+    assert history.quarters == []
+    assert history.latest is None
+
+
+# ===== Quarterly revenue (YoY) =====
+
+
+async def test_fetch_quarterly_revenue_orders_newest_first(yfin: YFinanceSource) -> None:
+    """quarterly_financials has dates as columns. Most recent first."""
+    df = pd.DataFrame(
+        {
+            pd.Timestamp("2026-01-31"): [50_000_000_000, 5_000_000_000],
+            pd.Timestamp("2025-10-31"): [48_000_000_000, 4_800_000_000],
+            pd.Timestamp("2025-07-31"): [47_000_000_000, 4_700_000_000],
+            pd.Timestamp("2025-04-30"): [45_000_000_000, 4_500_000_000],
+            pd.Timestamp("2025-01-31"): [42_000_000_000, 4_200_000_000],
+        },
+        index=["Total Revenue", "Operating Income"],
+    )
+    mock_t = MagicMock()
+    mock_t.quarterly_financials = df
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        rev = await yfin.fetch_quarterly_revenue("MSFT", cache=False)
+
+    assert isinstance(rev, QuarterlyRevenue)
+    assert len(rev.quarters) == 5
+    assert rev.quarters[0] == (date(2026, 1, 31), 50_000_000_000.0)
+    assert rev.quarters[4] == (date(2025, 1, 31), 42_000_000_000.0)
+
+    # YoY: Q0 (50B) vs Q-4 (42B) → +19.05%
+    assert rev.yoy_growth_pct == pytest.approx((50 - 42) / 42 * 100, rel=1e-3)
+
+
+async def test_fetch_quarterly_revenue_no_total_revenue_row_returns_empty(
+    yfin: YFinanceSource,
+) -> None:
+    df = pd.DataFrame(
+        {pd.Timestamp("2026-01-31"): [100]},
+        index=["Operating Income"],  # no Total Revenue
+    )
+    mock_t = MagicMock()
+    mock_t.quarterly_financials = df
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        rev = await yfin.fetch_quarterly_revenue("BOGUS", cache=False)
+    assert rev.quarters == []
+    assert rev.yoy_growth_pct is None
+
+
+async def test_fetch_quarterly_revenue_insufficient_history_returns_none_yoy(
+    yfin: YFinanceSource,
+) -> None:
+    """A young ticker (e.g. NU IPO 2021 short history) may not have 5 quarters."""
+    df = pd.DataFrame(
+        {
+            pd.Timestamp("2026-01-31"): [50_000_000_000],
+            pd.Timestamp("2025-10-31"): [48_000_000_000],
+        },
+        index=["Total Revenue"],
+    )
+    mock_t = MagicMock()
+    mock_t.quarterly_financials = df
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        rev = await yfin.fetch_quarterly_revenue("NU", cache=False)
+
+    assert len(rev.quarters) == 2
+    assert rev.yoy_growth_pct is None  # need Q0 + Q-4

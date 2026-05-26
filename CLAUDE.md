@@ -85,3 +85,6 @@ Special handling:
 <!-- Add a rule here every time Claude makes the same mistake twice. Example:
 - When using yfinance, ALWAYS check if data is empty before accessing; yfinance returns empty DataFrames silently on bad tickers
 -->
+
+- yfinance no expone analyst counts → eps_revisions filter usa "% cambio en mean EPS estimate" como proxy. Migrar a FMP/TipRanks cuando esté disponible para conteo real de revisions up/down.
+- Filtros weekly_downtrend usan SMA en timeframe semanal (SMA50_weekly = 50 semanas, no 50 días). Esto es intencional y refleja el spec.

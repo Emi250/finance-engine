@@ -40,13 +40,31 @@ add a net-value tiebreaker later if backtesting calls for it.
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
-from typing import Literal
+import asyncio
+import math
+from datetime import UTC, date, datetime, timedelta
+from typing import TYPE_CHECKING, Literal
 
 import structlog
 from pydantic import BaseModel, Field
 
-from src.scoring.base import PillarScore, Signal
+from src.config import settings
+from src.scoring.base import LayerScore, PillarScore, Signal
+from src.scoring.filters import TickerFilterInput, apply_filters
+from src.sources.yfinance_src import (
+    EarningsHistory,
+    EpsTrend,
+    PriceHistory,
+    QuarterlyRevenue,
+)
+
+if TYPE_CHECKING:
+    # Imported lazily to avoid the circular `openinsider → layer2_selection`
+    # import: `src/sources/openinsider.py` imports `InsiderTransaction` from
+    # this module to type its public API. We only need the source class for
+    # type hints in the aggregator, never at module import time.
+    from src.sources.openinsider import OpenInsiderSource
+    from src.sources.yfinance_src import YFinanceSource
 
 logger = structlog.get_logger(__name__)
 
@@ -220,10 +238,574 @@ def score_smart_money(
     )
 
 
+# =====================================================================
+# earnings_momentum pillar (SPEC §6) — weight 0.30 inside Layer 2
+# =====================================================================
+#
+# 3 signals (SPEC §6):
+#   eps_revisions_pct_90d   0.50   yfinance Ticker.eps_trend
+#   earnings_surprise_last_q 0.30  yfinance Ticker.earnings_history
+#   sales_growth_yoy        0.20   yfinance Ticker.quarterly_financials
+#
+# Practical notes vs. SPEC text:
+#
+# - SPEC describes eps_revisions as "% de analistas revisando estimates al
+#   alza". yfinance's `eps_trend` reports the consensus EPS at 5 timestamps
+#   (current / 7d / 30d / 60d / 90d ago) — not per-analyst counts. We score
+#   the % change of the current-quarter consensus instead. Thresholds are
+#   calibrated to typical EPS revision magnitudes (5% is already a strong
+#   revision); if backtesting demands a true "% of analysts" proxy we'll
+#   swap in yfinance's `eps_revisions` (or FMP) in the next iteration.
+#
+# - SPEC describes earnings_surprise_last_q as "Beat >5% Y guidance raised".
+#   yfinance exposes no clean "guidance raised" flag, so we simplify to
+#   magnitude of surprise only (per the user fallback).
+#
+# ETFs (SPY, XLE) have no per-name earnings — the pillar is skipped and
+# returns weight=0 so the Layer-2 aggregator can renormalize the other
+# pillars cleanly (next sprint).
+
+EARNINGS_MOMENTUM_WEIGHTS: dict[str, float] = {
+    "eps_revisions_pct_90d": 0.50,
+    "earnings_surprise_last_q": 0.30,
+    "sales_growth_yoy": 0.20,
+}
+assert sum(EARNINGS_MOMENTUM_WEIGHTS.values()) == 1.0, (
+    "earnings_momentum signal weights must sum to 1.0"
+)
+
+EARNINGS_MOMENTUM_PILLAR_WEIGHT: float = 0.30
+
+
+def _eps_revisions_score(trend: EpsTrend) -> tuple[float, float | None, dict[str, object]]:
+    """Return (score, pct_change, metadata) for the eps_revisions_pct_90d signal."""
+    current = trend.current_q_estimate
+    ago_90 = trend.current_q_estimate_90d_ago
+
+    if current is None or ago_90 is None or ago_90 == 0:
+        return (
+            0.0,
+            None,
+            {
+                "missing_data": True,
+                "reason": "yfinance eps_trend missing current or 90d-ago value",
+            },
+        )
+
+    pct = (current - ago_90) / abs(ago_90)
+    if pct >= 0.05:
+        score = 2.0
+    elif pct >= 0.02:
+        score = 1.0
+    elif pct > -0.02:
+        score = 0.0
+    elif pct > -0.05:
+        score = -1.0
+    else:
+        score = -2.0
+
+    return (
+        score,
+        pct,
+        {
+            "current_q_estimate": current,
+            "current_q_estimate_90d_ago": ago_90,
+            "pct_change": pct,
+        },
+    )
+
+
+def _earnings_surprise_score(
+    history: EarningsHistory,
+) -> tuple[float, float | None, dict[str, object]]:
+    """Return (score, surprise_pct, metadata) for earnings_surprise_last_q."""
+    latest = history.latest
+    if latest is None or latest.surprise_pct is None:
+        return (
+            0.0,
+            None,
+            {
+                "missing_data": True,
+                "reason": "yfinance earnings_history empty or no surprise_pct",
+            },
+        )
+
+    sp = latest.surprise_pct
+    if sp >= 5.0:
+        score = 2.0
+    elif sp >= 1.0:
+        score = 1.0
+    elif sp > -1.0:
+        score = 0.0
+    elif sp > -5.0:
+        score = -1.0
+    else:
+        score = -2.0
+
+    return (
+        score,
+        sp,
+        {
+            "quarter_date": latest.quarter_date.isoformat(),
+            "eps_actual": latest.eps_actual,
+            "eps_estimate": latest.eps_estimate,
+            "surprise_pct": sp,
+            "guidance_check_skipped": True,
+        },
+    )
+
+
+def _sales_growth_score(
+    revenue: QuarterlyRevenue,
+) -> tuple[float, float | None, dict[str, object]]:
+    """Return (score, yoy_pct, metadata) for sales_growth_yoy."""
+    yoy = revenue.yoy_growth_pct
+    if yoy is None:
+        return (
+            0.0,
+            None,
+            {
+                "missing_data": True,
+                "reason": "fewer than 5 quarters of revenue history",
+                "quarters_available": len(revenue.quarters),
+            },
+        )
+
+    if yoy > 20.0:
+        score = 2.0
+    elif yoy > 10.0:
+        score = 1.0
+    elif yoy >= 0.0:
+        score = 0.0
+    elif yoy >= -10.0:
+        score = -1.0
+    else:
+        score = -2.0
+
+    latest_q, latest_v = revenue.quarters[0]
+    ago_q, ago_v = revenue.quarters[4]
+    return (
+        score,
+        yoy,
+        {
+            "latest_quarter": latest_q.isoformat(),
+            "latest_revenue": latest_v,
+            "year_ago_quarter": ago_q.isoformat(),
+            "year_ago_revenue": ago_v,
+            "yoy_pct": yoy,
+        },
+    )
+
+
+def _etf_skip_pillar(ticker: str) -> PillarScore:
+    """ETFs (SPY, XLE) skip earnings entirely (no per-name earnings exist)."""
+    return PillarScore(
+        pillar="earnings_momentum",
+        score=0.0,
+        weight=0.0,
+        signals=[],
+        metadata={
+            "skipped": True,
+            "reason": f"ETF ({ticker.upper()}) — earnings pillar skipped",
+        },
+    )
+
+
+def score_earnings_momentum(
+    ticker: str,
+    eps_trend: EpsTrend,
+    earnings_history: EarningsHistory,
+    quarterly_revenue: QuarterlyRevenue,
+    as_of: datetime,
+) -> PillarScore:
+    """Compute the earnings_momentum `PillarScore` for one ticker.
+
+    ETFs short-circuit (score=0, weight=0) so the Layer-2 aggregator can
+    renormalize the other pillars without this one polluting the average.
+
+    Each signal degrades gracefully: missing yfinance data → score=0 + a
+    `missing_data` flag in `Signal.metadata`. The pillar never raises.
+    """
+    if ticker.upper() in {t.upper() for t in settings.etf_list}:
+        logger.info("earnings_momentum_etf_skip", ticker=ticker.upper())
+        return _etf_skip_pillar(ticker)
+
+    eps_score, eps_pct, eps_meta = _eps_revisions_score(eps_trend)
+    surprise_score, surprise_pct, surprise_meta = _earnings_surprise_score(earnings_history)
+    sales_score, sales_pct, sales_meta = _sales_growth_score(quarterly_revenue)
+
+    signals = [
+        _build_signal(
+            name="eps_revisions_pct_90d",
+            value=float(eps_pct) if eps_pct is not None else 0.0,
+            score=eps_score,
+            weight=EARNINGS_MOMENTUM_WEIGHTS["eps_revisions_pct_90d"],
+            source="yfinance:eps_trend",
+            timestamp=as_of,
+            metadata=eps_meta,
+        ),
+        _build_signal(
+            name="earnings_surprise_last_q",
+            value=float(surprise_pct) if surprise_pct is not None else 0.0,
+            score=surprise_score,
+            weight=EARNINGS_MOMENTUM_WEIGHTS["earnings_surprise_last_q"],
+            source="yfinance:earnings_history",
+            timestamp=as_of,
+            metadata=surprise_meta,
+        ),
+        _build_signal(
+            name="sales_growth_yoy",
+            value=float(sales_pct) if sales_pct is not None else 0.0,
+            score=sales_score,
+            weight=EARNINGS_MOMENTUM_WEIGHTS["sales_growth_yoy"],
+            source="yfinance:quarterly_financials",
+            timestamp=as_of,
+            metadata=sales_meta,
+        ),
+    ]
+
+    pillar_score = sum(s.score * s.weight for s in signals)
+    pillar_score = max(-2.0, min(2.0, pillar_score))
+
+    logger.info(
+        "earnings_momentum_scored",
+        ticker=ticker.upper(),
+        pillar_score=pillar_score,
+        eps_score=eps_score,
+        surprise_score=surprise_score,
+        sales_score=sales_score,
+    )
+
+    return PillarScore(
+        pillar="earnings_momentum",
+        score=pillar_score,
+        weight=EARNINGS_MOMENTUM_PILLAR_WEIGHT,
+        signals=signals,
+    )
+
+
+# =====================================================================
+# Stub pillars (SPEC §6) — declarative, NOT renormalized
+# =====================================================================
+#
+# SPEC §6 specifies 5 Layer-2 pillars; we currently have 2 implemented
+# (smart_money, earnings_momentum). The remaining 3 are emitted as
+# declarative stubs so:
+#
+# 1. `LayerScore.pillars` always has shape `len(pillars) == 5` for active
+#    (non-ETF, non-eliminated) tickers — downstream consumers don't have
+#    to branch on partial coverage.
+# 2. The aggregator does **not** renormalize weights when stubs are
+#    present. A stub contributes `score=0 * weight` to the weighted sum,
+#    so partial coverage shows up honestly as a muted layer score. This is
+#    deliberate (per user direction) — we want LayerScore to reflect data
+#    coverage, not a confidence-laundered "looks good" number.
+#
+# Each stub's metadata documents the gating data source it's waiting on.
+
+ANALYST_FILTERED_PILLAR_WEIGHT: float = 0.15
+SENTIMENT_CONTRARIAN_PILLAR_WEIGHT: float = 0.15
+VALUATION_PILLAR_WEIGHT: float = 0.10
+
+
+def compute_analyst_filtered(ticker: str) -> PillarScore:
+    """Stub for the analyst_filtered pillar (SPEC §6).
+
+    Waiting on per-analyst hit-rate tracking history — see SPEC §6:
+    "Solo analistas con hit_rate >55%". yfinance doesn't expose recommender
+    identities, so this needs a separate ingestion job (TipRanks scrape or
+    FMP analyst_estimates with the analyst-id field) plus 12-18 months of
+    forward-return tracking before we can score it.
+    """
+    return PillarScore(
+        pillar="analyst_filtered",
+        score=0.0,
+        weight=ANALYST_FILTERED_PILLAR_WEIGHT,
+        signals=[],
+        metadata={
+            "status": "stub",
+            "reason": "requires accuracy tracking history, post-MVP",
+        },
+    )
+
+
+def compute_sentiment_contrarian(ticker: str) -> PillarScore:
+    """Stub for the sentiment_contrarian pillar (SPEC §6).
+
+    Needs Google Trends + put/call ratio time series + retail-sentiment
+    indicators (AAII survey, social-media bullishness). Not blocked on a
+    single source but on the orchestration to assemble + normalize them.
+    """
+    return PillarScore(
+        pillar="sentiment_contrarian",
+        score=0.0,
+        weight=SENTIMENT_CONTRARIAN_PILLAR_WEIGHT,
+        signals=[],
+        metadata={
+            "status": "stub",
+            "reason": "requires Google Trends + put/call + AAII ingestion, post-MVP",
+        },
+    )
+
+
+def compute_valuation(ticker: str) -> PillarScore:
+    """Stub for the valuation pillar (SPEC §6).
+
+    Needs sector-relative P/E, EV/EBITDA, and historical-z-score context.
+    yfinance exposes ratios via `Ticker.info` but the sector medians /
+    historical bands need separate caching. Deferred to keep the MVP lean.
+    """
+    return PillarScore(
+        pillar="valuation",
+        score=0.0,
+        weight=VALUATION_PILLAR_WEIGHT,
+        signals=[],
+        metadata={
+            "status": "stub",
+            "reason": "requires sector-relative ratios + historical bands, post-MVP",
+        },
+    )
+
+
+# =====================================================================
+# Layer 2 aggregator (SPEC §6)
+# =====================================================================
+#
+# Order is intentional and *strict*:
+#   1. ETF bypass    — ETFs have no per-name fundamentals, Layer 2 is N/A.
+#   2. Filters first — eliminated tickers short-circuit at score=-3.
+#   3. Pillars in parallel — only paid for if filters pass.
+#   4. Weighted sum WITHOUT renormalization — stubs mute the layer
+#      honestly.
+
+LAYER2_WEIGHT_IN_TOTAL: float = 0.50
+LAYER2_ELIMINATED_SENTINEL: float = -3.0
+LAYER2_INSIDER_LOOKBACK_30D: int = 30
+
+
+def _bypass_etf(
+    ticker: str, as_of: datetime
+) -> LayerScore:
+    """ETFs (SPY, XLE) have no per-name fundamentals — Layer 2 doesn't apply."""
+    return LayerScore(
+        layer="selection",
+        score=0.0,
+        weight=LAYER2_WEIGHT_IN_TOTAL,
+        pillars=[],
+        computed_at=as_of,
+        metadata={
+            "etf_bypass": True,
+            "reason": (
+                "ETF - Layer 2 bypassed, decision guided by macro + technical"
+            ),
+            "ticker": ticker.upper(),
+        },
+    )
+
+
+def _eliminated(
+    ticker: str, reasons: list[str], as_of: datetime
+) -> LayerScore:
+    """Filter-eliminated ticker → sentinel -3 score (SPEC §6)."""
+    return LayerScore(
+        layer="selection",
+        score=LAYER2_ELIMINATED_SENTINEL,
+        weight=LAYER2_WEIGHT_IN_TOTAL,
+        pillars=[],
+        computed_at=as_of,
+        metadata={
+            "eliminated": True,
+            "reasons": reasons,
+            "ticker": ticker.upper(),
+        },
+    )
+
+
+def _avg_volume_30d(history: PriceHistory) -> float | None:
+    """Average daily volume over the last min(30, len(points)) sessions."""
+    if not history.points:
+        return None
+    tail = history.points[-30:]
+    vols = [p.volume for p in tail if p.volume > 0]
+    return sum(vols) / len(vols) if vols else None
+
+
+def _sma_weekly(history: PriceHistory, n: int) -> float | None:
+    """Simple moving average over the last `n` weekly closes."""
+    closes = [p.close for p in history.points if not math.isnan(p.close)]
+    if len(closes) < n:
+        return None
+    return sum(closes[-n:]) / float(n)
+
+
+def _insider_net_value_30d(
+    transactions: list[InsiderTransaction], as_of: date
+) -> float:
+    """Net insider $-flow in the last 30d (buys positive, sells negative)."""
+    window_start = as_of - timedelta(days=LAYER2_INSIDER_LOOKBACK_30D)
+    net = 0.0
+    for t in transactions:
+        if not (window_start <= t.transaction_date <= as_of):
+            continue
+        if t.transaction_type == "buy":
+            net += t.value
+        else:
+            net -= t.value
+    return net
+
+
+async def _build_filter_input(
+    ticker: str,
+    yfin: YFinanceSource,
+    openinsider: OpenInsiderSource,
+    market_cap_override: float | None,
+) -> tuple[TickerFilterInput, list[InsiderTransaction], EpsTrend]:
+    """Fetch everything the eliminating filters need (SPEC §6).
+
+    Returns the populated `TickerFilterInput`, the 90-day insider
+    transaction list (re-used by `score_smart_money` so we only hit
+    OpenInsider once), and the `EpsTrend` object (re-used by
+    `score_earnings_momentum` for the same reason).
+
+    `eps_trend` is fetched here — *before* filters run — because filter #3
+    (`eps_estimate_dropping_90d`) needs it. For eliminated tickers this is
+    one extra yfinance call we'd otherwise skip, but it's amortized: the
+    earnings pillar would have to fetch it anyway for tickers that pass.
+    """
+    daily_task = yfin.fetch_history(ticker, period="2mo", interval="1d")
+    weekly_task = yfin.fetch_history(ticker, period="5y", interval="1wk")
+    info_task = yfin.fetch_company_info(ticker)
+    eps_trend_task = yfin.fetch_eps_trend(ticker)
+    insider_task = openinsider.fetch_recent_transactions(
+        ticker, lookback_days=INSIDER_LOOKBACK_DAYS
+    )
+
+    daily, weekly, info, eps_trend, transactions = await asyncio.gather(
+        daily_task, weekly_task, info_task, eps_trend_task, insider_task
+    )
+
+    market_cap = market_cap_override
+    if market_cap is None and info.market_cap is not None:
+        market_cap = float(info.market_cap)
+
+    small_cap_opt_in = ticker.upper() in {t.upper() for t in settings.small_cap_list}
+
+    inputs = TickerFilterInput(
+        ticker=ticker,
+        volume_30d_avg=_avg_volume_30d(daily),
+        insider_net_value_30d=(
+            _insider_net_value_30d(transactions, datetime.now(UTC).date())
+            if transactions
+            else 0.0
+        ),
+        eps_trend=eps_trend,
+        price=daily.latest_close,
+        sma50_weekly=_sma_weekly(weekly, 50),
+        sma200_weekly=_sma_weekly(weekly, 200),
+        market_cap=market_cap,
+        small_cap_opt_in=small_cap_opt_in,
+    )
+    return inputs, transactions, eps_trend
+
+
+async def compute_layer2(
+    ticker: str,
+    *,
+    yfin: YFinanceSource,
+    openinsider: OpenInsiderSource,
+    market_cap: float | None = None,
+    as_of: datetime | None = None,
+) -> LayerScore:
+    """End-to-end Layer 2: filters → 5 pillars → weighted aggregate.
+
+    Order (strict):
+      1. ETF bypass (SPY, XLE) — return immediately, no fetching.
+      2. Build filter inputs and run `apply_filters`. If eliminated,
+         return `score=-3.0` with `metadata.reasons` — no pillar work.
+      3. Fetch earnings_momentum inputs in parallel.
+      4. Score 5 pillars: 2 from real data, 3 stubs.
+      5. Weighted average using SPEC §6 weights as-is (no renormalization;
+         stubs mute the layer honestly).
+    """
+    normalized = ticker.upper()
+    ts = as_of or datetime.now(UTC)
+
+    logger.info("layer2_compute_start", ticker=normalized)
+
+    if normalized in {t.upper() for t in settings.etf_list}:
+        logger.info("layer2_etf_bypass", ticker=normalized)
+        return _bypass_etf(normalized, ts)
+
+    filter_input, transactions_90d, eps_trend = await _build_filter_input(
+        normalized, yfin, openinsider, market_cap
+    )
+    passes, reasons = apply_filters(filter_input)
+    if not passes:
+        logger.info("layer2_filters_failed", ticker=normalized, reasons=reasons)
+        return _eliminated(normalized, reasons, ts)
+
+    logger.info("layer2_filters_passed", ticker=normalized)
+
+    # eps_trend was already fetched inside `_build_filter_input` (filter 3
+    # needs it). Only the remaining two earnings inputs go out now.
+    earnings_history_task = yfin.fetch_earnings_history(normalized)
+    quarterly_revenue_task = yfin.fetch_quarterly_revenue(normalized)
+    earnings_history, quarterly_revenue = await asyncio.gather(
+        earnings_history_task, quarterly_revenue_task
+    )
+
+    smart_money = score_smart_money(normalized, transactions_90d, ts)
+    earnings = score_earnings_momentum(
+        normalized, eps_trend, earnings_history, quarterly_revenue, ts
+    )
+    analyst = compute_analyst_filtered(normalized)
+    sentiment = compute_sentiment_contrarian(normalized)
+    valuation = compute_valuation(normalized)
+
+    pillars = [smart_money, earnings, analyst, sentiment, valuation]
+    weighted = sum(p.score * p.weight for p in pillars)
+    # Clamp tiny float drift to the LayerScore bound.
+    weighted = max(-2.0, min(2.0, weighted))
+
+    active = sum(1 for p in pillars if p.metadata.get("status") != "stub")
+    stubbed = len(pillars) - active
+    logger.info(
+        "layer2_compute_done",
+        ticker=normalized,
+        score=weighted,
+        pillars_active=active,
+        pillars_stubbed=stubbed,
+    )
+
+    return LayerScore(
+        layer="selection",
+        score=weighted,
+        weight=LAYER2_WEIGHT_IN_TOTAL,
+        pillars=pillars,
+        computed_at=ts,
+        metadata={
+            "pillars_active": active,
+            "pillars_stubbed": stubbed,
+        },
+    )
+
+
 __all__ = [
+    "ANALYST_FILTERED_PILLAR_WEIGHT",
+    "EARNINGS_MOMENTUM_PILLAR_WEIGHT",
+    "EARNINGS_MOMENTUM_WEIGHTS",
     "INSIDER_LOOKBACK_DAYS",
     "InsiderTransaction",
+    "LAYER2_ELIMINATED_SENTINEL",
+    "LAYER2_WEIGHT_IN_TOTAL",
+    "SENTIMENT_CONTRARIAN_PILLAR_WEIGHT",
     "SMART_MONEY_PILLAR_WEIGHT",
     "SMART_MONEY_WEIGHTS",
+    "VALUATION_PILLAR_WEIGHT",
+    "compute_analyst_filtered",
+    "compute_layer2",
+    "compute_sentiment_contrarian",
+    "compute_valuation",
+    "score_earnings_momentum",
     "score_smart_money",
 ]

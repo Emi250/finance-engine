@@ -6,27 +6,39 @@ sentinel score of -3, but conceptually it short-circuits scoring — there is no
 point computing pillars for a name we won't trade). The score sentinel itself
 lives in the aggregator, not here; this module only decides pass/fail.
 
-The five filters, verbatim from SPEC §6:
+The five filters, mapped to what we can actually compute on yfinance today:
 
-| # | Predicate                                              | Rationale            |
-|---|--------------------------------------------------------|----------------------|
-| 1 | `volume_30d_avg < 5_000_000`                           | Liquidity floor      |
-| 2 | `insider_net_value_30d < -5_000_000`                   | Mass insider selling |
-| 3 | `eps_revisions_up_pct_90d < 30`                        | Negative momentum    |
-| 4 | `price < SMA200_weekly AND price < SMA50_weekly`       | Clear downtrend      |
-| 5 | `market_cap < 500_000_000` (unless small-cap opt-in)   | Smallcap exclusion   |
+| # | SPEC §6 predicate                                       | Implementation             |
+|---|---------------------------------------------------------|----------------------------|
+| 1 | `volume_30d_avg < 5_000_000`                            | yfinance daily history     |
+| 2 | `insider_net_value_30d < -5_000_000`                    | openinsider (stubbed)      |
+| 3 | `eps_revisions_up_pct_90d < 30`                         | proxy: mean EPS estimate   |
+|   |                                                         | dropped >5% in 90d         |
+| 4 | `price < SMA200_weekly AND price < SMA50_weekly`        | yfinance weekly history    |
+| 5 | `market_cap < 500_000_000` (unless small-cap opt-in)    | yfinance `Ticker.info`     |
 
-**Missing data**: a filter whose required input is `None` is skipped (the
-ticker is **not** eliminated on that filter alone). The skipped filter name is
-returned via the third tuple element of `apply_filters` so callers can decide
-whether to gate scoring on data freshness. This is the conservative-on-data
-choice the user already made in `compute_layer1`: don't penalize on absent
-inputs, just narrow what we know.
+### Filter 3 deviation (yfinance limitation)
 
-**`small_cap_opt_in`**: SPEC §6 names the carve-out ("a menos que opt-in") and
-the watchlist puts VIST in `SMALL_CAP_EXCEPTIONS`. The caller is responsible
-for deriving this flag from `settings.small_cap_list`; this module just honors
-the bool.
+SPEC §6 wants "% of analysts revising up" — a per-analyst count yfinance
+doesn't expose. Until FMP / TipRanks lands, we proxy with: did the *mean*
+EPS estimate for the current quarter drop >5% in the last 90 days?
+Directional information without the per-analyst granularity, but it
+catches the failure case the SPEC filter targets (negative momentum).
+
+### Predicate convention
+
+Every predicate returns `(passes, reason)`:
+
+- `(None, None)` → input missing, filter skipped (not eliminated)
+- `(True, None)` → ticker passes this filter
+- `(False, "...")` → ticker eliminated; reason is rendered into the
+  `LayerScore.metadata["reasons"]` list. The reason may include the actual
+  value that fired (e.g. `"EPS estimate dropped -7.3% in 90d"`) — that's
+  why per-predicate dynamic strings exist instead of relying on a single
+  static `FilterRule.description`.
+
+`small_cap_opt_in` short-circuits the smallcap filter. Set it from
+`settings.small_cap_list` membership at the call site.
 """
 
 from __future__ import annotations
@@ -37,21 +49,37 @@ from dataclasses import dataclass
 import structlog
 from pydantic import BaseModel, Field
 
+from src.sources.yfinance_src import EpsTrend
+
 logger = structlog.get_logger(__name__)
+
+
+# Predicate result: (passes, reason).
+#   passes=None  → filter skipped (input missing)
+#   passes=True  → passes (no reason needed)
+#   passes=False → eliminated (reason explains why)
+FilterResult = tuple[bool | None, str | None]
 
 
 class TickerFilterInput(BaseModel):
     """Inputs the eliminating filters need.
 
     All numeric fields are nullable: a `None` means the data source didn't
-    return a value for that ticker yet (e.g. EPS revisions before FMP is wired).
-    The filter that depends on a `None` is skipped, not failed.
+    return a value for that ticker yet. The filter that depends on a `None`
+    is skipped, not failed.
+
+    `eps_trend` carries the (already-typed) yfinance `EpsTrend` object so
+    the filter can derive the % change in mean estimate without needing
+    raw DataFrame access — see module docstring for why this replaces
+    SPEC's `eps_revisions_up_pct_90d` for now.
     """
+
+    model_config = {"arbitrary_types_allowed": False}
 
     ticker: str
     volume_30d_avg: float | None = Field(default=None, ge=0)
     insider_net_value_30d: float | None = None  # signed: positive = net buying
-    eps_revisions_up_pct_90d: float | None = Field(default=None, ge=0, le=100)
+    eps_trend: EpsTrend | None = None
     price: float | None = Field(default=None, ge=0)
     sma50_weekly: float | None = Field(default=None, ge=0)
     sma200_weekly: float | None = Field(default=None, ge=0)
@@ -60,75 +88,101 @@ class TickerFilterInput(BaseModel):
 
 
 # ===== Per-filter predicates =====
-#
-# Each predicate returns `None` if it cannot evaluate (missing input), `True`
-# if the ticker **fails** the filter (eliminated), or `False` if it passes.
 
 
-def _fail_low_volume(t: TickerFilterInput) -> bool | None:
+def filter_low_volume(t: TickerFilterInput) -> FilterResult:
     if t.volume_30d_avg is None:
-        return None
-    return t.volume_30d_avg < 5_000_000
+        return None, None
+    if t.volume_30d_avg < 5_000_000:
+        return False, f"volume_30d_avg {t.volume_30d_avg:,.0f} < 5,000,000"
+    return True, None
 
 
-def _fail_insider_selling(t: TickerFilterInput) -> bool | None:
+def filter_insider_mass_selling(t: TickerFilterInput) -> FilterResult:
     if t.insider_net_value_30d is None:
-        return None
-    return t.insider_net_value_30d < -5_000_000
+        return None, None
+    if t.insider_net_value_30d < -5_000_000:
+        return False, (
+            f"insider_net_value_30d ${t.insider_net_value_30d:,.0f} < -$5,000,000"
+        )
+    return True, None
 
 
-def _fail_eps_revisions(t: TickerFilterInput) -> bool | None:
-    if t.eps_revisions_up_pct_90d is None:
-        return None
-    return t.eps_revisions_up_pct_90d < 30.0
+def filter_eps_estimate_dropping(t: TickerFilterInput) -> FilterResult:
+    """If mean EPS estimate dropped >5% in 90d → eliminate (negative momentum).
+
+    Proxy for SPEC §6's `eps_revisions_up_pct_90d < 30` filter. yfinance
+    doesn't expose per-analyst counts; we use the % change in consensus
+    estimate as a directional signal instead. Missing data → skipped, not
+    failed (conservative-on-data — we don't assume the worst).
+    """
+    if t.eps_trend is None:
+        return None, None
+    current = t.eps_trend.current_q_estimate
+    ago_90 = t.eps_trend.current_q_estimate_90d_ago
+    if current is None or ago_90 is None or ago_90 == 0:
+        return None, None
+    pct_change = (current - ago_90) / abs(ago_90) * 100.0
+    if pct_change < -5.0:
+        return False, f"EPS estimate dropped {pct_change:.1f}% in 90d"
+    return True, None
 
 
-def _fail_weekly_downtrend(t: TickerFilterInput) -> bool | None:
+def filter_weekly_downtrend(t: TickerFilterInput) -> FilterResult:
     if t.price is None or t.sma50_weekly is None or t.sma200_weekly is None:
-        return None
-    return t.price < t.sma200_weekly and t.price < t.sma50_weekly
+        return None, None
+    if t.price < t.sma200_weekly and t.price < t.sma50_weekly:
+        return False, (
+            f"weekly downtrend (price {t.price:.2f} < SMA50_weekly "
+            f"{t.sma50_weekly:.2f} & SMA200_weekly {t.sma200_weekly:.2f})"
+        )
+    return True, None
 
 
-def _fail_smallcap(t: TickerFilterInput) -> bool | None:
+def filter_smallcap(t: TickerFilterInput) -> FilterResult:
     if t.market_cap is None:
-        return None
+        return None, None
     if t.small_cap_opt_in:
-        return False
-    return t.market_cap < 500_000_000
+        return True, None
+    if t.market_cap < 500_000_000:
+        return False, (
+            f"market_cap ${t.market_cap:,.0f} < $500,000,000 (no opt-in)"
+        )
+    return True, None
 
 
 @dataclass(frozen=True)
 class FilterRule:
     name: str
     description: str
-    predicate: Callable[[TickerFilterInput], bool | None]
+    predicate: Callable[[TickerFilterInput], FilterResult]
 
 
 ELIMINATING_FILTERS: tuple[FilterRule, ...] = (
     FilterRule(
         name="low_volume_30d",
         description="volume_30d_avg < 5,000,000",
-        predicate=_fail_low_volume,
+        predicate=filter_low_volume,
     ),
     FilterRule(
         name="insider_mass_selling_30d",
         description="insider_net_value_30d < -5,000,000",
-        predicate=_fail_insider_selling,
+        predicate=filter_insider_mass_selling,
     ),
     FilterRule(
-        name="eps_revisions_negative_90d",
-        description="eps_revisions_up_pct_90d < 30",
-        predicate=_fail_eps_revisions,
+        name="eps_estimate_dropping_90d",
+        description="mean EPS estimate dropped >5% in 90d (yfinance proxy)",
+        predicate=filter_eps_estimate_dropping,
     ),
     FilterRule(
         name="weekly_downtrend",
         description="price < SMA200_weekly AND price < SMA50_weekly",
-        predicate=_fail_weekly_downtrend,
+        predicate=filter_weekly_downtrend,
     ),
     FilterRule(
         name="smallcap_excluded",
         description="market_cap < 500,000,000 (unless small_cap_opt_in)",
-        predicate=_fail_smallcap,
+        predicate=filter_smallcap,
     ),
 )
 
@@ -140,23 +194,24 @@ def apply_filters(
 
     Returns `(passes, reasons_failed)`:
       - `passes` is `True` iff no filter fired (skipped filters don't count).
-      - `reasons_failed` lists the human-readable descriptions of every filter
-        that fired. Empty when `passes` is `True`.
+      - `reasons_failed` lists the human-readable reasons returned by each
+        firing predicate. Empty when `passes` is `True`.
 
-    Filters with missing inputs (predicate → `None`) are skipped and logged via
-    `structlog` at `info` level under the `filter_skipped` event so callers can
-    track data-coverage gaps without surfacing them as failures.
+    Filters with missing inputs (predicate → `(None, None)`) are skipped and
+    logged via `structlog` at `info` level under the `filter_skipped` event.
     """
     failed: list[str] = []
     skipped: list[str] = []
 
     for rule in ELIMINATING_FILTERS:
-        result = rule.predicate(ticker_data)
-        if result is None:
+        passes, reason = rule.predicate(ticker_data)
+        if passes is None:
             skipped.append(rule.name)
             continue
-        if result is True:
-            failed.append(rule.description)
+        if not passes:
+            # `reason` should always be set when the predicate fails; fall
+            # back to the rule description if a predicate forgets to set it.
+            failed.append(reason or rule.description)
 
     if skipped:
         logger.info(
@@ -165,19 +220,25 @@ def apply_filters(
             skipped=skipped,
         )
 
-    passes = not failed
+    passes_all = not failed
     logger.info(
         "filters_evaluated",
         ticker=ticker_data.ticker,
-        passes=passes,
+        passes=passes_all,
         failed=failed,
     )
-    return passes, failed
+    return passes_all, failed
 
 
 __all__ = [
     "ELIMINATING_FILTERS",
+    "FilterResult",
     "FilterRule",
     "TickerFilterInput",
     "apply_filters",
+    "filter_eps_estimate_dropping",
+    "filter_insider_mass_selling",
+    "filter_low_volume",
+    "filter_smallcap",
+    "filter_weekly_downtrend",
 ]

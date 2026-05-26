@@ -7,7 +7,17 @@ from src.scoring.filters import (
     ELIMINATING_FILTERS,
     TickerFilterInput,
     apply_filters,
+    filter_eps_estimate_dropping,
 )
+from src.sources.yfinance_src import EpsTrend
+
+
+def _eps_trend(current: float | None, ago_90: float | None) -> EpsTrend:
+    return EpsTrend(
+        ticker="MSFT",
+        current_q_estimate=current,
+        current_q_estimate_90d_ago=ago_90,
+    )
 
 
 def _passing_input(**overrides: object) -> TickerFilterInput:
@@ -16,7 +26,9 @@ def _passing_input(**overrides: object) -> TickerFilterInput:
         "ticker": "MSFT",
         "volume_30d_avg": 30_000_000,
         "insider_net_value_30d": 1_000_000,
-        "eps_revisions_up_pct_90d": 60.0,
+        # Mean EPS estimate went up 10% in 90d → easily passes the
+        # `dropped >5%` filter.
+        "eps_trend": _eps_trend(1.65, 1.50),
         "price": 400.0,
         "sma50_weekly": 380.0,
         "sma200_weekly": 350.0,
@@ -35,7 +47,7 @@ def test_exactly_five_filters_per_spec() -> None:
     assert {r.name for r in ELIMINATING_FILTERS} == {
         "low_volume_30d",
         "insider_mass_selling_30d",
-        "eps_revisions_negative_90d",
+        "eps_estimate_dropping_90d",
         "weekly_downtrend",
         "smallcap_excluded",
     }
@@ -77,15 +89,88 @@ def test_insider_at_threshold_passes() -> None:
     assert passes is True
 
 
-def test_eps_revisions_below_30pct_fails() -> None:
-    passes, reasons = apply_filters(_passing_input(eps_revisions_up_pct_90d=29.9))
+# ===== eps_estimate_dropping_90d (new) =====
+
+
+def test_eps_estimate_strong_drop_fails() -> None:
+    """current 1.40 vs 90d ago 1.50 → -6.7% → eliminate."""
+    passes, reasons = apply_filters(
+        _passing_input(eps_trend=_eps_trend(1.40, 1.50))
+    )
     assert passes is False
-    assert any("eps_revisions_up_pct_90d" in r for r in reasons)
+    assert any("EPS estimate dropped" in r for r in reasons)
 
 
-def test_eps_revisions_at_30pct_passes() -> None:
-    passes, _ = apply_filters(_passing_input(eps_revisions_up_pct_90d=30.0))
+def test_eps_estimate_mild_drop_passes() -> None:
+    """current 1.45 vs 90d ago 1.50 → -3.3% → within tolerance."""
+    passes, reasons = apply_filters(
+        _passing_input(eps_trend=_eps_trend(1.45, 1.50))
+    )
     assert passes is True
+    assert reasons == []
+
+
+def test_eps_estimate_just_above_threshold_passes() -> None:
+    """Filter is strict `pct < -5`; -4% passes cleanly.
+
+    Avoid testing exactly -5% — floating-point makes `(0.95-1.0)/1.0*100`
+    evaluate to `-5.000000000000004` which the strict `<` test trips on.
+    """
+    passes, _ = apply_filters(_passing_input(eps_trend=_eps_trend(0.96, 1.0)))
+    assert passes is True
+
+
+def test_eps_estimate_upward_revision_passes() -> None:
+    passes, _ = apply_filters(_passing_input(eps_trend=_eps_trend(2.0, 1.0)))
+    assert passes is True
+
+
+def test_eps_estimate_missing_eps_trend_skips_filter() -> None:
+    """Conservative-on-data: no eps_trend → filter skipped, not failed."""
+    passes, reasons = apply_filters(_passing_input(eps_trend=None))
+    assert passes is True
+    assert reasons == []
+
+
+def test_eps_estimate_missing_values_inside_eps_trend_skips_filter() -> None:
+    """Missing `current_q_estimate` or `90d_ago` → filter skipped."""
+    passes, reasons = apply_filters(
+        _passing_input(eps_trend=_eps_trend(None, 1.50))
+    )
+    assert passes is True
+    assert reasons == []
+
+
+def test_eps_estimate_zero_baseline_skips_filter() -> None:
+    """Divide-by-zero guard: ago_90 == 0 → skip rather than crash."""
+    passes, reasons = apply_filters(_passing_input(eps_trend=_eps_trend(1.0, 0.0)))
+    assert passes is True
+    assert reasons == []
+
+
+def test_filter_eps_estimate_dropping_direct_call() -> None:
+    """Sanity-check the new predicate's public-API contract directly."""
+    # Failing case — reason string should carry the actual pct.
+    passes, reason = filter_eps_estimate_dropping(
+        _passing_input(eps_trend=_eps_trend(0.85, 1.0))
+    )
+    assert passes is False
+    assert reason is not None and "-15" in reason and "90d" in reason
+
+    # Passing case — no reason.
+    passes, reason = filter_eps_estimate_dropping(
+        _passing_input(eps_trend=_eps_trend(1.10, 1.0))
+    )
+    assert passes is True
+    assert reason is None
+
+    # Skip case — no reason.
+    passes, reason = filter_eps_estimate_dropping(_passing_input(eps_trend=None))
+    assert passes is None
+    assert reason is None
+
+
+# ===== Weekly downtrend =====
 
 
 def test_weekly_downtrend_fails_when_below_both_smas() -> None:
@@ -105,8 +190,13 @@ def test_weekly_downtrend_passes_when_above_sma50_only() -> None:
     assert reasons == []
 
 
+# ===== Smallcap =====
+
+
 def test_smallcap_excluded_by_default() -> None:
-    passes, reasons = apply_filters(_passing_input(market_cap=499_000_000, small_cap_opt_in=False))
+    passes, reasons = apply_filters(
+        _passing_input(market_cap=499_000_000, small_cap_opt_in=False)
+    )
     assert passes is False
     assert any("market_cap" in r for r in reasons)
 
@@ -131,7 +221,7 @@ def test_multiple_failures_are_all_reported() -> None:
     passes, reasons = apply_filters(
         _passing_input(
             volume_30d_avg=1_000_000,
-            eps_revisions_up_pct_90d=10.0,
+            eps_trend=_eps_trend(0.80, 1.0),  # -20% drop
             price=200.0,
             sma50_weekly=220.0,
             sma200_weekly=250.0,
@@ -173,8 +263,3 @@ def test_all_inputs_missing_passes_with_no_reasons() -> None:
 def test_negative_volume_rejected_by_model() -> None:
     with pytest.raises(ValueError):
         TickerFilterInput(ticker="X", volume_30d_avg=-1)
-
-
-def test_eps_revisions_capped_at_100() -> None:
-    with pytest.raises(ValueError):
-        TickerFilterInput(ticker="X", eps_revisions_up_pct_90d=101)
