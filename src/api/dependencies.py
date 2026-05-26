@@ -10,6 +10,7 @@ from __future__ import annotations
 from functools import lru_cache
 
 from src.sources.fred import FredSource
+from src.sources.openinsider import OpenInsiderSource
 from src.sources.yfinance_src import YFinanceSource
 
 
@@ -23,4 +24,9 @@ def get_yfinance_source() -> YFinanceSource:
     return YFinanceSource()
 
 
-__all__ = ["get_fred_source", "get_yfinance_source"]
+@lru_cache(maxsize=1)
+def get_openinsider_source() -> OpenInsiderSource:
+    return OpenInsiderSource()
+
+
+__all__ = ["get_fred_source", "get_openinsider_source", "get_yfinance_source"]

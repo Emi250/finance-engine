@@ -16,6 +16,7 @@ import structlog
 from fastapi import FastAPI
 
 from src.api.routes.macro import router as macro_router
+from src.api.routes.tickers import router as tickers_router
 from src.config import settings
 
 
@@ -57,3 +58,4 @@ async def health() -> dict[str, str]:
 
 
 app.include_router(macro_router)
+app.include_router(tickers_router)
