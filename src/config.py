@@ -1,0 +1,93 @@
+"""Application settings loaded from environment / .env via pydantic-settings."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    # === AI (Gemini) ===
+    google_api_key: SecretStr = SecretStr("")
+    gemini_model_reasoning: str = "gemini-2.5-pro"
+    gemini_model_extraction: str = "gemini-2.5-flash"
+
+    # === Data Sources ===
+    fred_api_key: SecretStr = SecretStr("")
+    fmp_api_key: SecretStr = SecretStr("")
+    newsapi_key: SecretStr = SecretStr("")
+    alpha_vantage_key: SecretStr = SecretStr("")
+    glassnode_api_key: SecretStr = SecretStr("")
+
+    # === Database ===
+    database_url: str = (
+        "postgresql+asyncpg://investment:investment@localhost:5432/investment_engine"
+    )
+    database_url_sync: str = (
+        "postgresql://investment:investment@localhost:5432/investment_engine"
+    )
+
+    # === Cache ===
+    cache_dir: str = "./cache"
+    redis_url: str | None = None
+
+    # === Alerts ===
+    telegram_bot_token: SecretStr = SecretStr("")
+    telegram_chat_id: str = ""
+
+    # === App ===
+    app_env: str = "dev"
+    log_level: str = "INFO"
+    timezone: str = "America/Santiago"
+
+    # === Universe (comma-separated) ===
+    tier_1_tickers: str = "MSFT,TSM,SPY,MELI,BRK.B,COST"
+    tier_2_tickers: str = "NU,VIST,NVDA,GOOGL,V,LLY,XLE"
+    etf_tickers: str = "SPY,XLE"
+    small_cap_exceptions: str = "VIST"
+    short_history_flag: str = "NU"
+
+    @staticmethod
+    def _split(csv: str) -> list[str]:
+        return [t.strip() for t in csv.split(",") if t.strip()]
+
+    @property
+    def tier_1_list(self) -> list[str]:
+        return self._split(self.tier_1_tickers)
+
+    @property
+    def tier_2_list(self) -> list[str]:
+        return self._split(self.tier_2_tickers)
+
+    @property
+    def etf_list(self) -> list[str]:
+        return self._split(self.etf_tickers)
+
+    @property
+    def small_cap_list(self) -> list[str]:
+        return self._split(self.small_cap_exceptions)
+
+    @property
+    def short_history_list(self) -> list[str]:
+        return self._split(self.short_history_flag)
+
+    @property
+    def watchlist(self) -> list[str]:
+        return self.tier_1_list + self.tier_2_list
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+
+
+settings = get_settings()

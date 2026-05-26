@@ -1,0 +1,344 @@
+"""SQLAlchemy 2.0 declarative models for all persistence tables.
+
+Maps SPEC.md §4 (Raw data, Computed scores, Tracking) to async-ready tables.
+Pydantic schemas with overlapping names (LayerScore, Decision) live in
+`src/scoring/base.py` and are intentionally distinct — DB rows persist
+denormalized snapshots, Pydantic models cross module boundaries.
+"""
+
+from __future__ import annotations
+
+from datetime import date as _date
+from datetime import datetime
+from decimal import Decimal
+from enum import StrEnum
+from typing import Any
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    text,
+)
+from sqlalchemy import Enum as SAEnum
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+# =====================================================================
+# Enums
+# =====================================================================
+
+
+class LayerType(StrEnum):
+    MACRO = "macro"
+    SELECTION = "selection"
+    TIMING = "timing"
+
+
+class ActionType(StrEnum):
+    STRONG_BUY = "STRONG_BUY"
+    BUY = "BUY"
+    ACCUMULATE = "ACCUMULATE"
+    HOLD = "HOLD"
+    TRIM = "TRIM"
+    SELL = "SELL"
+    STRONG_SELL = "STRONG_SELL"
+
+
+class InsiderTxnType(StrEnum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class AnalystActionType(StrEnum):
+    UPGRADE = "upgrade"
+    DOWNGRADE = "downgrade"
+    INITIATE = "initiate"
+    REITERATE = "reiterate"
+
+
+# =====================================================================
+# Raw data
+# =====================================================================
+
+
+class MacroIndicator(Base):
+    __tablename__ = "macro_indicators"
+
+    date: Mapped[_date] = mapped_column(Date, primary_key=True)
+    indicator: Mapped[str] = mapped_column(String(64), primary_key=True)
+    source: Mapped[str] = mapped_column(String(32), primary_key=True)
+    value: Mapped[float] = mapped_column(Numeric(20, 6), nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )
+
+
+class Price(Base):
+    __tablename__ = "prices"
+
+    ticker: Mapped[str] = mapped_column(String(16), primary_key=True)
+    date: Mapped[_date] = mapped_column(Date, primary_key=True)
+    source: Mapped[str] = mapped_column(String(32), primary_key=True)
+    open: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
+    high: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
+    low: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
+    close: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
+    volume: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (Index("ix_prices_ticker_date", "ticker", "date"),)
+
+
+class InsiderTransaction(Base):
+    __tablename__ = "insider_transactions"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    ticker: Mapped[str] = mapped_column(String(16), nullable=False)
+    date: Mapped[_date] = mapped_column(Date, nullable=False)
+    insider_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    role: Mapped[str | None] = mapped_column(String(64))
+    transaction_type: Mapped[InsiderTxnType] = mapped_column(
+        SAEnum(InsiderTxnType, name="insider_txn_type"), nullable=False
+    )
+    shares: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    price: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
+    value: Mapped[Decimal] = mapped_column(Numeric(22, 2), nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_insider_txn_ticker_date", "ticker", "date"),
+        UniqueConstraint(
+            "ticker",
+            "date",
+            "insider_name",
+            "transaction_type",
+            "shares",
+            "price",
+            name="uq_insider_txn_natural",
+        ),
+    )
+
+
+class AnalystRating(Base):
+    __tablename__ = "analyst_ratings"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    ticker: Mapped[str] = mapped_column(String(16), nullable=False)
+    date: Mapped[_date] = mapped_column(Date, nullable=False)
+    firm: Mapped[str] = mapped_column(String(128), nullable=False)
+    analyst: Mapped[str | None] = mapped_column(String(128))
+    action: Mapped[AnalystActionType] = mapped_column(
+        SAEnum(AnalystActionType, name="analyst_action_type"), nullable=False
+    )
+    price_target: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    prev_target: Mapped[Decimal | None] = mapped_column(Numeric(18, 6))
+    accuracy_score: Mapped[float | None] = mapped_column(Numeric(6, 4))
+
+    __table_args__ = (Index("ix_analyst_ratings_ticker_date", "ticker", "date"),)
+
+
+class EarningsEstimate(Base):
+    __tablename__ = "earnings_estimates"
+
+    ticker: Mapped[str] = mapped_column(String(16), primary_key=True)
+    period: Mapped[str] = mapped_column(String(16), primary_key=True)  # e.g. "2026Q1"
+    estimate_eps: Mapped[float | None] = mapped_column(Numeric(12, 4))
+    actual_eps: Mapped[float | None] = mapped_column(Numeric(12, 4))
+    revisions_up_30d: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    revisions_down_30d: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=text("now()"),
+        onupdate=text("now()"),
+        nullable=False,
+    )
+
+
+class NewsArticle(Base):
+    __tablename__ = "news_articles"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    ticker: Mapped[str | None] = mapped_column(String(16))  # null for macro/market-wide news
+    date: Mapped[_date] = mapped_column(Date, nullable=False)
+    source: Mapped[str] = mapped_column(String(64), nullable=False)
+    title: Mapped[str] = mapped_column(String(512), nullable=False)
+    url: Mapped[str] = mapped_column(String(1024), nullable=False, unique=True)
+    sentiment_score: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    claude_summary: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (Index("ix_news_articles_ticker_date", "ticker", "date"),)
+
+
+class OptionsMetric(Base):
+    __tablename__ = "options_metrics"
+
+    ticker: Mapped[str] = mapped_column(String(16), primary_key=True)
+    date: Mapped[_date] = mapped_column(Date, primary_key=True)
+    put_call_ratio: Mapped[float | None] = mapped_column(Numeric(8, 4))
+    iv_rank: Mapped[float | None] = mapped_column(Numeric(6, 4))
+    skew_25d: Mapped[float | None] = mapped_column(Numeric(8, 4))
+    gex: Mapped[float | None] = mapped_column(Numeric(22, 2))  # gamma exposure (notional)
+
+
+class OnchainMetric(Base):
+    __tablename__ = "onchain_metrics"
+
+    ticker: Mapped[str] = mapped_column(String(16), primary_key=True)
+    date: Mapped[_date] = mapped_column(Date, primary_key=True)
+    metric: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[float] = mapped_column(Numeric(24, 8), nullable=False)
+
+
+# =====================================================================
+# Computed scores (snapshot by date)
+# =====================================================================
+
+
+class LayerScore(Base):
+    __tablename__ = "layer_scores"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    ticker: Mapped[str] = mapped_column(String(16), nullable=False)
+    layer: Mapped[LayerType] = mapped_column(
+        SAEnum(LayerType, name="layer_type"), nullable=False
+    )
+    date: Mapped[_date] = mapped_column(Date, nullable=False)
+    score: Mapped[float] = mapped_column(Numeric(5, 4), nullable=False)
+    pillars_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'")
+    )
+    regime: Mapped[str | None] = mapped_column(String(32))  # only populated for layer="macro"
+    computed_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )
+
+    __table_args__ = (
+        UniqueConstraint("ticker", "layer", "date", name="uq_layer_scores_ticker_layer_date"),
+        Index("ix_layer_scores_ticker_date", "ticker", "date"),
+    )
+
+
+class Decision(Base):
+    __tablename__ = "decisions"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    ticker: Mapped[str] = mapped_column(String(16), nullable=False)
+    date: Mapped[_date] = mapped_column(Date, nullable=False)
+    total_score: Mapped[float] = mapped_column(Numeric(5, 4), nullable=False)
+    action: Mapped[ActionType] = mapped_column(
+        SAEnum(ActionType, name="action_type"), nullable=False
+    )
+    position_size: Mapped[float] = mapped_column(Numeric(6, 2), nullable=False)  # % of portfolio
+    reasoning_md: Mapped[str | None] = mapped_column(Text)
+    layers_json: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'{}'")
+    )
+    timing_plan_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    confidence: Mapped[float | None] = mapped_column(Numeric(4, 3))
+    risk_overrides: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'")
+    )
+    claude_overrides: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )
+
+    outcomes: Mapped[list[PredictionOutcome]] = relationship(
+        back_populates="decision", cascade="all, delete-orphan"
+    )
+
+    __table_args__ = (
+        Index("ix_decisions_ticker_date", "ticker", "date"),
+        UniqueConstraint("ticker", "date", name="uq_decisions_ticker_date"),
+    )
+
+
+# =====================================================================
+# Tracking
+# =====================================================================
+
+
+class PredictionOutcome(Base):
+    __tablename__ = "predictions_outcomes"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    decision_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("decisions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    evaluated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    days_elapsed: Mapped[int] = mapped_column(Integer, nullable=False)
+    return_pct: Mapped[float] = mapped_column(Numeric(8, 4), nullable=False)
+    vs_benchmark_pct: Mapped[float] = mapped_column(Numeric(8, 4), nullable=False)
+    hit: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+    decision: Mapped[Decision] = relationship(back_populates="outcomes")
+
+    __table_args__ = (
+        UniqueConstraint(
+            "decision_id", "days_elapsed", name="uq_outcomes_decision_days"
+        ),
+        Index("ix_outcomes_decision", "decision_id"),
+    )
+
+
+class AnalystAccuracy(Base):
+    __tablename__ = "analyst_accuracy"
+
+    firm: Mapped[str] = mapped_column(String(128), primary_key=True)
+    analyst: Mapped[str] = mapped_column(String(128), primary_key=True)
+    last_updated: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=text("now()"),
+        onupdate=text("now()"),
+        nullable=False,
+    )
+    hit_rate_3m: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    hit_rate_6m: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    hit_rate_12m: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    n_predictions: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+
+
+__all__ = [
+    "Base",
+    # Enums
+    "LayerType",
+    "ActionType",
+    "InsiderTxnType",
+    "AnalystActionType",
+    # Raw data
+    "MacroIndicator",
+    "Price",
+    "InsiderTransaction",
+    "AnalystRating",
+    "EarningsEstimate",
+    "NewsArticle",
+    "OptionsMetric",
+    "OnchainMetric",
+    # Computed scores
+    "LayerScore",
+    "Decision",
+    # Tracking
+    "PredictionOutcome",
+    "AnalystAccuracy",
+]
