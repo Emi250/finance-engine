@@ -1,0 +1,478 @@
+"""Decision Engine — Layer 1 + 2 + 3 → final Decision (SPEC §8).
+
+This is the convergence point of the deterministic scoring stack. It runs
+the three layers in parallel, blends them with the SPEC §8 weights
+(30/50/20), maps the total score to an `ActionType` + position size,
+computes a coverage-based confidence, applies the Risk Management overlay
+(SPEC §11), and persists the result to the `decisions` table.
+
+Special cases (early returns):
+- Layer 2 score == LAYER2_ELIMINATED_SENTINEL (-3.0) → action=HOLD,
+  position_size_pct=0, metadata flag `eliminated_by_filters`. No risk overlay.
+- Layer 2 metadata.etf_bypass=True (SPY, XLE) → proceed normally; decision
+  is driven by L1 + L3. We log a note so callers know L2 is muted.
+
+Confidence (MVP, coverage-based):
+- For each layer, fraction of non-stub pillars (metadata.status != "stub").
+- Weighted by layer weight (macro 0.30, selection 0.50, timing 0.20).
+- ETF-bypassed Layer 2 contributes coverage=0 (no per-name fundamentals)
+  but its 0.50 weight stays — the decision is then by definition <50%
+  confident, which is honest given two layers carry it.
+
+Raw signals dict:
+- Extracted from layer/pillar/signal metadata. Used downstream by the
+  synthesis prompt (`format_decision_context`) but emitted independently
+  so callers that don't need synthesis don't pay the LLM cost.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from typing import Any
+
+import structlog
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.db.models import ActionType as DBActionType
+from src.db.models import Decision as DBDecision
+from src.models.portfolio import Portfolio
+from src.portfolio.store import load_portfolio
+from src.scoring.base import ActionType, Decision, LayerScore
+from src.scoring.layer1_pipeline import run_layer1
+from src.scoring.layer2_selection import (
+    LAYER2_ELIMINATED_SENTINEL,
+    compute_layer2,
+)
+from src.scoring.layer3_timing import compute_layer3
+from src.scoring.risk import apply_risk_overlay
+from src.sources.fred import FredSource
+from src.sources.google_trends import GoogleTrendsSource
+from src.sources.openinsider import OpenInsiderSource
+from src.sources.yfinance_src import YFinanceSource
+
+logger = structlog.get_logger(__name__)
+
+
+# ===== SPEC §8 weights =====
+
+LAYER_WEIGHTS: dict[str, float] = {
+    "macro": 0.30,
+    "selection": 0.50,
+    "timing": 0.20,
+}
+
+
+# ===== Action mapping (SPEC §8) =====
+
+
+def map_score_to_action(total_score: float) -> tuple[ActionType, float]:
+    """SPEC §8: total_score → (action, position_size_pct)."""
+    if total_score > 1.5:
+        return ActionType.STRONG_BUY, 10.0
+    if total_score > 0.8:
+        return ActionType.BUY, 7.5
+    if total_score > 0.3:
+        return ActionType.ACCUMULATE, 5.0
+    if total_score > -0.3:
+        return ActionType.HOLD, 0.0
+    if total_score > -0.8:
+        return ActionType.TRIM, -50.0
+    if total_score > -1.5:
+        return ActionType.SELL, -75.0
+    return ActionType.STRONG_SELL, -100.0
+
+
+# ===== Confidence (coverage-based MVP) =====
+
+
+def compute_confidence(layers: list[LayerScore]) -> float:
+    """Coverage of non-stub pillars, weighted by SPEC §8 layer weights.
+
+    ETF-bypassed Layer 2 (no pillars) is treated as coverage=0; the layer's
+    weight still counts against the total, so ETF decisions are honestly
+    capped well below 1.0.
+    """
+    total = 0.0
+    for layer in layers:
+        weight = LAYER_WEIGHTS.get(layer.layer, 0.0)
+        if not layer.pillars:
+            # ETF bypass or elimination — no pillars to count.
+            continue
+        non_stub = [p for p in layer.pillars if p.metadata.get("status") != "stub"]
+        coverage = len(non_stub) / len(layer.pillars)
+        total += coverage * weight
+    return round(total, 2)
+
+
+# ===== Raw signals extraction =====
+
+
+def _extract_raw_signals(layers: list[LayerScore]) -> dict[str, Any]:
+    """Pull the raw, unscaled values from layer/pillar/signal metadata.
+
+    Best-effort: keys are present only when the underlying signal had usable
+    data. Missing keys are simply omitted (downstream consumers must tolerate).
+    """
+    out: dict[str, Any] = {}
+
+    for layer in layers:
+        if layer.layer == "macro":
+            out["macro_regime"] = layer.regime
+            out["macro_score"] = round(layer.score, 3)
+            for pillar in layer.pillars:
+                for sig in pillar.signals:
+                    out[f"macro_{sig.name}"] = sig.value
+        elif layer.layer == "selection":
+            out["selection_score"] = round(layer.score, 3)
+            if layer.metadata.get("etf_bypass"):
+                out["selection_etf_bypass"] = True
+            if layer.metadata.get("eliminated"):
+                out["selection_eliminated_reasons"] = layer.metadata.get("reasons", [])
+            for pillar in layer.pillars:
+                if pillar.pillar == "smart_money":
+                    for sig in pillar.signals:
+                        if sig.name == "insider_cluster_buying":
+                            out["insider_distinct_buyers_90d"] = sig.metadata.get("distinct_buyers")
+                            out["insider_distinct_sellers_90d"] = sig.metadata.get(
+                                "distinct_sellers"
+                            )
+                elif pillar.pillar == "earnings_momentum":
+                    for sig in pillar.signals:
+                        if sig.name == "eps_revisions_pct_90d":
+                            out["eps_revisions_pct_90d"] = sig.metadata.get("pct_change")
+                        elif sig.name == "earnings_surprise_last_q":
+                            out["last_q_earnings_surprise_pct"] = sig.metadata.get("surprise_pct")
+                        elif sig.name == "sales_growth_yoy":
+                            out["sales_growth_yoy_pct"] = sig.metadata.get("yoy_pct")
+                elif pillar.pillar == "sentiment_contrarian":
+                    for sig in pillar.signals:
+                        if sig.name == "google_trends_extreme":
+                            out["google_trends_52w_percentile"] = sig.metadata.get("percentile_52w")
+                        elif sig.name == "short_interest_dynamics":
+                            out["short_pct_of_float"] = sig.metadata.get(
+                                "short_percent_of_float_pct"
+                            )
+                            out["short_days_to_cover"] = sig.metadata.get("days_to_cover")
+                        elif sig.name == "put_call_ratio":
+                            out["put_call_volume_ratio"] = sig.metadata.get("put_call_volume_ratio")
+                elif pillar.pillar == "valuation":
+                    for sig in pillar.signals:
+                        if sig.name == "pe_vs_own_historical":
+                            out["forward_over_trailing_pe"] = sig.metadata.get(
+                                "forward_over_trailing_pe"
+                            )
+                            out["trailing_pe"] = sig.metadata.get("trailing_pe")
+                            out["forward_pe"] = sig.metadata.get("forward_pe")
+                        elif sig.name == "fcf_yield_vs_10y":
+                            out["fcf_yield_pct"] = sig.metadata.get("fcf_yield_pct")
+                            out["ten_year_yield_pct"] = sig.metadata.get("ten_year_yield_pct")
+                            out["fcf_minus_10y_pp"] = sig.metadata.get("spread_pp")
+                        elif sig.name == "peg_ratio":
+                            out["peg_ratio"] = sig.metadata.get("peg_ratio")
+        elif layer.layer == "timing":
+            out["timing_score"] = round(layer.score, 3)
+            for pillar in layer.pillars:
+                for sig in pillar.signals:
+                    if sig.name == "support_resistance_distance":
+                        out["current_price"] = sig.metadata.get("price")
+                        out["sma_50_daily"] = sig.metadata.get("sma50")
+                        out["sma_200_daily"] = sig.metadata.get("sma200")
+                    elif sig.name == "rsi_weekly":
+                        out["rsi_weekly"] = sig.metadata.get("rsi")
+                    elif sig.name == "realized_vol_regime":
+                        out["realized_vol_30d_annualized"] = sig.metadata.get("annualized_vol_30d")
+                        out["realized_vol_percentile_rank"] = sig.metadata.get("percentile_rank")
+
+    return {k: v for k, v in out.items() if v is not None}
+
+
+# ===== Aggregation =====
+
+
+def _aggregate_total(layers: list[LayerScore]) -> float:
+    """Weighted blended score (SPEC §8). Clamps to Pydantic [-2, 2] bound."""
+    total = sum(layer.score * LAYER_WEIGHTS[layer.layer] for layer in layers)
+    return max(-2.0, min(2.0, total))
+
+
+def _eliminated_decision(
+    ticker: str, layers: list[LayerScore], ts: datetime, raw_signals: dict[str, Any]
+) -> Decision:
+    """Build a SELL decision for filter-eliminated tickers (Layer 2 == -3).
+
+    Rationale: filters are deterministic quality checks. If a ticker fails them,
+    we don't want to enter (no-op if we don't hold it) AND we want out (clear
+    exit signal if we do). `SELL` handles both. `confidence=1.0` because the
+    elimination is rule-based — no probabilistic guess involved.
+    """
+    selection = next((layer for layer in layers if layer.layer == "selection"), None)
+    reasons = (selection.metadata.get("reasons") if selection else []) or []
+    raw_signals["selection_eliminated_reasons"] = reasons
+    return Decision(
+        ticker=ticker,
+        timestamp=ts,
+        total_score=-2.0,
+        action=ActionType.SELL,
+        position_size_pct=-100.0,
+        layers=layers,
+        reasoning_md="",
+        timing_plan=None,
+        confidence=1.0,
+        risk_overrides=[],
+        claude_overrides=[],
+        metadata={
+            "eliminated_by_filters": True,
+            "elimination_reasons": reasons,
+        },
+    )
+
+
+async def _run_layers(
+    ticker: str,
+    *,
+    fred: FredSource,
+    yfin: YFinanceSource,
+    openinsider: OpenInsiderSource,
+    google_trends: GoogleTrendsSource | None = None,
+) -> tuple[LayerScore, LayerScore, LayerScore]:
+    """Run all 3 layers concurrently.
+
+    Layer 1 (macro) is ticker-independent but kept in the gather() for the
+    code clarity (and so its cache benefit is realized — FRED has 4h TTL).
+
+    `fred` is now also passed to Layer 2 (for the DGS10 10y treasury yield
+    used by the valuation pillar's FCF-yield-spread signal); `google_trends`
+    feeds the sentiment_contrarian pillar.
+    """
+    l1_task = run_layer1(fred, yfin)
+    l2_task = compute_layer2(
+        ticker,
+        yfin=yfin,
+        openinsider=openinsider,
+        fred=fred,
+        google_trends=google_trends,
+    )
+    l3_task = compute_layer3(ticker, yfin=yfin)
+    l1, l2, l3 = await asyncio.gather(l1_task, l2_task, l3_task)
+    return l1, l2, l3
+
+
+# ===== Persistence =====
+
+
+async def persist_decision(decision: Decision, db: AsyncSession) -> int:
+    """Upsert one decision row by (ticker, date) and return its id.
+
+    The `decisions` table has a unique constraint on (ticker, date); we
+    update the row in place if it exists so re-running the engine on the
+    same day overwrites the snapshot rather than failing.
+    """
+    from sqlalchemy import select
+
+    # JSONB column is typed `dict[str, Any]` on the model — wrap the list in a
+    # `{"layers": [...], "metadata": {...}}` envelope so the runtime payload
+    # and the type agree, and the decision-level metadata survives a roundtrip.
+    layers_payload: dict[str, Any] = {
+        "layers": [layer.model_dump(mode="json") for layer in decision.layers],
+        "metadata": decision.metadata,
+    }
+    timing_plan_json = (
+        decision.timing_plan.model_dump(mode="json") if decision.timing_plan is not None else None
+    )
+    risk_overrides_json: list[dict[str, Any]] = [
+        ov.model_dump(mode="json") for ov in decision.risk_overrides
+    ]
+
+    decision_date = decision.timestamp.date()
+    existing = await db.execute(
+        select(DBDecision).where(
+            DBDecision.ticker == decision.ticker,
+            DBDecision.date == decision_date,
+        )
+    )
+    row = existing.scalar_one_or_none()
+    if row is None:
+        row = DBDecision(
+            ticker=decision.ticker,
+            date=decision_date,
+            total_score=decision.total_score,
+            action=DBActionType(decision.action.value),
+            position_size=decision.position_size_pct,
+            reasoning_md=decision.reasoning_md or None,
+            layers_json=layers_payload,
+            timing_plan_json=timing_plan_json,
+            confidence=decision.confidence,
+            risk_overrides=risk_overrides_json,
+            claude_overrides=decision.claude_overrides,
+        )
+        db.add(row)
+    else:
+        row.total_score = decision.total_score
+        row.action = DBActionType(decision.action.value)
+        row.position_size = decision.position_size_pct
+        row.reasoning_md = decision.reasoning_md or None
+        row.layers_json = layers_payload
+        row.timing_plan_json = timing_plan_json
+        row.confidence = decision.confidence
+        row.risk_overrides = risk_overrides_json
+        row.claude_overrides = decision.claude_overrides
+
+    await db.flush()
+    assert row.id is not None
+    await db.commit()
+    return row.id
+
+
+# ===== Entry point =====
+
+
+async def compute_decision(
+    ticker: str,
+    *,
+    fred: FredSource,
+    yfin: YFinanceSource,
+    openinsider: OpenInsiderSource,
+    google_trends: GoogleTrendsSource | None = None,
+    db: AsyncSession | None = None,
+    persist: bool = True,
+    as_of: datetime | None = None,
+) -> tuple[Decision, dict[str, Any]]:
+    """End-to-end decision for one ticker.
+
+    Returns `(decision, raw_signals)`. `raw_signals` is the unscaled inputs
+    dict the synthesis prompt expects — callers that want the LLM narrative
+    feed it back to `synthesize_full_decision`.
+
+    `db` is required when `persist=True`. If you only need an in-memory
+    decision (tests, dry-runs), pass `persist=False` and `db=None`.
+    """
+    normalized = ticker.upper()
+    ts = as_of or datetime.now(UTC)
+    log = logger.bind(component="decision_engine", ticker=normalized)
+    log.info("decision_compute_start")
+
+    layer1, layer2, layer3 = await _run_layers(
+        normalized,
+        fred=fred,
+        yfin=yfin,
+        openinsider=openinsider,
+        google_trends=google_trends,
+    )
+    layers = [layer1, layer2, layer3]
+    raw_signals = _extract_raw_signals(layers)
+
+    # ---- Filter elimination: short-circuit (preliminary SELL, overlay decides) ----
+    if layer2.score == LAYER2_ELIMINATED_SENTINEL:
+        decision = _eliminated_decision(normalized, layers, ts, raw_signals)
+        log.info(
+            "decision_eliminated_by_filters",
+            reasons=layer2.metadata.get("reasons"),
+        )
+        decision = await _apply_overlay(decision, normalized, raw_signals, yfin=yfin)
+        if persist and db is not None:
+            await persist_decision(decision, db)
+        return decision, raw_signals
+
+    # ---- ETF: proceed normally, decision is driven by L1 + L3 ----
+    is_etf = bool(layer2.metadata.get("etf_bypass"))
+    if is_etf:
+        log.info(
+            "decision_etf_processing",
+            reason="Layer 2 bypassed — decision driven by Layer 1 (macro) + Layer 3 (technical)",
+        )
+
+    # ---- Aggregate ----
+    total_score = _aggregate_total(layers)
+    action, position_size_pct = map_score_to_action(total_score)
+    confidence = compute_confidence(layers)
+
+    decision_metadata: dict[str, Any] = {}
+    if is_etf:
+        decision_metadata["etf_bypass"] = True
+
+    decision = Decision(
+        ticker=normalized,
+        timestamp=ts,
+        total_score=total_score,
+        action=action,
+        position_size_pct=position_size_pct,
+        layers=layers,
+        reasoning_md="",
+        timing_plan=None,
+        confidence=confidence,
+        risk_overrides=[],
+        claude_overrides=[],
+        metadata=decision_metadata,
+    )
+
+    # ---- Risk overlay (SPEC §11) ----
+    decision = await _apply_overlay(decision, normalized, raw_signals, yfin=yfin)
+
+    log.info(
+        "decision_computed",
+        total_score=decision.total_score,
+        action=decision.action.value,
+        position_size_pct=decision.position_size_pct,
+        confidence=decision.confidence,
+        risk_overrides=len(decision.risk_overrides),
+        etf_bypass=is_etf,
+    )
+
+    if persist and db is not None:
+        await persist_decision(decision, db)
+
+    return decision, raw_signals
+
+
+async def _apply_overlay(
+    decision: Decision,
+    ticker: str,
+    raw_signals: dict[str, Any],
+    *,
+    yfin: YFinanceSource,
+) -> Decision:
+    """Load portfolio, gather prices + sector, run the risk overlay.
+
+    Failures degrade gracefully: portfolio loads to defaults if the JSON
+    is missing; sector lookup returns None and the overlay skips
+    `max_sector_pct` (with a warning); price-fetch errors fall back to
+    cost_basis inside the Portfolio model."""
+    portfolio: Portfolio = await load_portfolio()
+    current_price = float(raw_signals.get("current_price") or 0.0)
+    sector = await yfin.fetch_sector(ticker)
+    prices: dict[str, float] = {}
+    if current_price > 0:
+        prices[ticker] = current_price
+
+    other_tickers = [t for t in portfolio.positions if t != ticker]
+    if other_tickers:
+        fetched = await asyncio.gather(
+            *(yfin.fetch_current_price(t) for t in other_tickers),
+            return_exceptions=True,
+        )
+        for other, value in zip(other_tickers, fetched, strict=True):
+            if isinstance(value, BaseException):
+                continue
+            if isinstance(value, (int, float)) and value > 0:
+                prices[other] = float(value)
+
+    decision, overrides = await apply_risk_overlay(
+        decision,
+        portfolio=portfolio,
+        current_price=current_price,
+        ticker=ticker,
+        sector=sector,
+        prices=prices,
+    )
+    decision.risk_overrides = overrides
+    return decision
+
+
+__all__ = [
+    "LAYER_WEIGHTS",
+    "compute_confidence",
+    "compute_decision",
+    "map_score_to_action",
+    "persist_decision",
+]

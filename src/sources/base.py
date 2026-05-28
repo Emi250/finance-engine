@@ -220,9 +220,7 @@ class AbstractSource(ABC):  # noqa: B024 — abstract by convention; subclasses 
             self.logger.info("source_fetch_start", endpoint=endpoint)
             response = await client.get(endpoint, params=params)
             response.raise_for_status()
-            self.logger.info(
-                "source_fetch_ok", endpoint=endpoint, status=response.status_code
-            )
+            self.logger.info("source_fetch_ok", endpoint=endpoint, status=response.status_code)
             return response.json()
 
         data = await self.run_with_retry(_op, op_name=f"GET {endpoint}")

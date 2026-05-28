@@ -128,8 +128,44 @@ class TimingPlan(BaseModel):
     generated_at: datetime
 
 
+class RiskLimits(BaseModel):
+    """Portfolio-aware risk thresholds (SPEC §11). Defaults match the spec —
+    callers can pass a customized instance to `apply_risk_overlay` for
+    backtests or stress scenarios."""
+
+    MAX_POSITION_PCT: float = 10.0
+    MAX_SECTOR_PCT: float = 30.0
+    MIN_CASH_PCT: float = 10.0
+    STOP_LOSS_PCT: float = -15.0  # trailing from cost_basis (inclusive boundary)
+
+
+class RiskOverride(BaseModel):
+    """One audit record of a rule firing inside the risk overlay.
+
+    Keeps the original action / size alongside the new ones so the audit
+    chain is reconstructible even after multiple rules chain together.
+    `metadata` carries rule-specific context (e.g. cost_basis, current_price,
+    portfolio pct values that triggered the rule).
+    """
+
+    rule: str
+    original_action: ActionType
+    new_action: ActionType
+    original_position_size_pct: float
+    new_position_size_pct: float
+    reason: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
 class Decision(BaseModel):
-    """Final, persisted decision for a ticker at a point in time."""
+    """Final, persisted decision for a ticker at a point in time.
+
+    `metadata` carries decision-level annotations that don't fit elsewhere:
+    `eliminated_by_filters` (bool) + `elimination_reasons` (list[str]) for
+    tickers that failed Layer 2 filters; `etf_bypass` (bool) when Layer 2
+    was skipped (SPY/XLE). It's the canonical place callers should look
+    for "why this decision looks the way it does" beyond `risk_overrides`.
+    """
 
     ticker: str
     timestamp: datetime
@@ -140,8 +176,9 @@ class Decision(BaseModel):
     reasoning_md: str  # Gemini synthesis output
     timing_plan: TimingPlan | None  # only when action ∈ BUY_FAMILY
     confidence: float = Field(ge=0, le=1)
-    risk_overrides: list[str] = Field(default_factory=list)
+    risk_overrides: list[RiskOverride] = Field(default_factory=list)
     claude_overrides: list[str] = Field(default_factory=list)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 __all__ = [
@@ -152,6 +189,8 @@ __all__ = [
     "LayerName",
     "LayerScore",
     "PillarScore",
+    "RiskLimits",
+    "RiskOverride",
     "SELL_FAMILY",
     "Signal",
     "TimingAdvice",

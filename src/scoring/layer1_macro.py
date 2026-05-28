@@ -197,9 +197,9 @@ LAYER1_TOTAL_WEIGHT: float = 0.30
 @dataclass(frozen=True)
 class Regime:
     name: str
-    score_low: float       # inclusive
-    score_high: float      # exclusive
-    portfolio_band: str    # e.g. "80-100%"
+    score_low: float  # inclusive
+    score_high: float  # exclusive
+    portfolio_band: str  # e.g. "80-100%"
 
 
 REGIMES: tuple[Regime, ...] = (

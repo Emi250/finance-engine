@@ -19,15 +19,18 @@ from textwrap import dedent
 import structlog
 
 from src.ai.client import GeminiClient
-from src.ai.prompts.synthesis import SYNTHESIS_SYSTEM_PROMPT
+from src.ai.prompts.synthesis import SYNTHESIS_SYSTEM_PROMPT, format_decision_context
 from src.config import settings
-from src.scoring.base import LayerScore
+from src.scoring.base import Decision, LayerScore
 
 logger = structlog.get_logger(__name__)
 
-# SPEC §9: synthesis runs cool — 0.3 for consistency, 1500 tokens cap.
+# SPEC §9: synthesis runs cool — 0.3 for consistency. The token cap
+# accommodates Gemini 2.5 Pro's internal thinking budget (which counts
+# against `max_output_tokens`): SPEC originally allowed 1500 for visible
+# text, we now allocate ~3000 for thinking + 1500 for output.
 SYNTHESIS_TEMPERATURE: float = 0.3
-SYNTHESIS_MAX_OUTPUT_TOKENS: int = 1500
+SYNTHESIS_MAX_OUTPUT_TOKENS: int = 4500
 
 
 def format_macro_only_context(layer1: LayerScore) -> str:
@@ -111,9 +114,53 @@ async def synthesize_macro_regime(
     return text
 
 
+async def synthesize_full_decision(
+    decision: Decision,
+    raw_signals: dict[str, object],
+    client: GeminiClient | None = None,
+) -> str:
+    """Generate markdown reasoning for a full per-ticker `Decision`.
+
+    Uses the canonical `format_decision_context` (SPEC §9) — the same prompt
+    template documented in the synthesis system message — so the model sees
+    layers + raw signals in the shape it was tuned for.
+
+    Same temperature / token budget as `synthesize_macro_regime`. Gemini
+    only narrates; it never modifies the deterministic action or position.
+    """
+    gem = client or GeminiClient()
+    log = logger.bind(component="decision_advisor", op="synthesize_full_decision")
+
+    user_prompt = format_decision_context(decision, raw_signals)
+    log.info(
+        "synthesis_full_start",
+        ticker=decision.ticker,
+        action=decision.action.value,
+        total_score=decision.total_score,
+        raw_signals_keys=len(raw_signals),
+    )
+
+    text = await gem.generate_text(
+        model=settings.gemini_model_reasoning,
+        system=SYNTHESIS_SYSTEM_PROMPT,
+        prompt=user_prompt,
+        temperature=SYNTHESIS_TEMPERATURE,
+        max_output_tokens=SYNTHESIS_MAX_OUTPUT_TOKENS,
+    )
+
+    log.info(
+        "synthesis_full_done",
+        ticker=decision.ticker,
+        model=settings.gemini_model_reasoning,
+        chars=len(text),
+    )
+    return text
+
+
 __all__ = [
     "SYNTHESIS_MAX_OUTPUT_TOKENS",
     "SYNTHESIS_TEMPERATURE",
     "format_macro_only_context",
+    "synthesize_full_decision",
     "synthesize_macro_regime",
 ]

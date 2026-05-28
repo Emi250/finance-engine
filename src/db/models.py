@@ -216,9 +216,7 @@ class LayerScore(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     ticker: Mapped[str] = mapped_column(String(16), nullable=False)
-    layer: Mapped[LayerType] = mapped_column(
-        SAEnum(LayerType, name="layer_type"), nullable=False
-    )
+    layer: Mapped[LayerType] = mapped_column(SAEnum(LayerType, name="layer_type"), nullable=False)
     date: Mapped[_date] = mapped_column(Date, nullable=False)
     score: Mapped[float] = mapped_column(Numeric(5, 4), nullable=False)
     pillars_json: Mapped[dict[str, Any]] = mapped_column(
@@ -252,7 +250,7 @@ class Decision(Base):
     )
     timing_plan_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     confidence: Mapped[float | None] = mapped_column(Numeric(4, 3))
-    risk_overrides: Mapped[list[str]] = mapped_column(
+    risk_overrides: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'")
     )
     claude_overrides: Mapped[list[str]] = mapped_column(
@@ -295,9 +293,7 @@ class PredictionOutcome(Base):
     decision: Mapped[Decision] = relationship(back_populates="outcomes")
 
     __table_args__ = (
-        UniqueConstraint(
-            "decision_id", "days_elapsed", name="uq_outcomes_decision_days"
-        ),
+        UniqueConstraint("decision_id", "days_elapsed", name="uq_outcomes_decision_days"),
         Index("ix_outcomes_decision", "decision_id"),
     )
 

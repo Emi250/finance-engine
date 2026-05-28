@@ -130,9 +130,7 @@ class FredSource(AbstractSource):
         for row in raw.get("observations", []):
             raw_val = row.get("value", ".")
             value = None if raw_val in (".", "", None) else float(raw_val)
-            observations.append(
-                FredObservation(date=date.fromisoformat(row["date"]), value=value)
-            )
+            observations.append(FredObservation(date=date.fromisoformat(row["date"]), value=value))
         return FredSeries(series_id=series_id, observations=observations)
 
     # ===== Convenience: the 3 SPEC §5 Layer 1 signals owned by FRED =====
@@ -172,6 +170,36 @@ class FredSource(AbstractSource):
         return await self.fetch_series(
             client, "NFCI", observation_start=observation_start, cache=cache
         )
+
+    async def fetch_dgs10(
+        self,
+        client: httpx.AsyncClient,
+        observation_start: date | None = None,
+        *,
+        cache: bool = True,
+    ) -> FredSeries:
+        """10-Year Treasury Constant Maturity Rate (`DGS10`, percent).
+
+        Used by the Layer 2 `valuation` pillar (SPEC §6) as the
+        risk-free benchmark for FCF yield comparisons. FRED publishes
+        DGS10 daily; the latest non-null value is the spot 10y yield in
+        percent (e.g. 4.32 = 4.32%).
+        """
+        return await self.fetch_series(
+            client, "DGS10", observation_start=observation_start, cache=cache
+        )
+
+    async def fetch_dgs10_latest(self, *, cache: bool = True) -> float | None:
+        """Convenience: latest 10y yield (percent) as a single float.
+
+        Owns the `httpx.AsyncClient` lifecycle so the Layer 2 aggregator
+        can pull it without managing the client. Returns `None` if FRED
+        has no recent observations (extremely unlikely for DGS10, but
+        defended for unit-test mockability).
+        """
+        async with self.client() as client:
+            series = await self.fetch_dgs10(client, cache=cache)
+        return series.latest_value
 
     async def fetch_all_fred_layer1(
         self,

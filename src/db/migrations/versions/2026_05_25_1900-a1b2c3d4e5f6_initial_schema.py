@@ -83,9 +83,7 @@ def upgrade() -> None:
             name="uq_insider_txn_natural",
         ),
     )
-    op.create_index(
-        "ix_insider_txn_ticker_date", "insider_transactions", ["ticker", "date"]
-    )
+    op.create_index("ix_insider_txn_ticker_date", "insider_transactions", ["ticker", "date"])
 
     op.create_table(
         "analyst_ratings",
@@ -110,9 +108,7 @@ def upgrade() -> None:
         sa.Column("accuracy_score", sa.Numeric(6, 4), nullable=True),
         sa.PrimaryKeyConstraint("id"),
     )
-    op.create_index(
-        "ix_analyst_ratings_ticker_date", "analyst_ratings", ["ticker", "date"]
-    )
+    op.create_index("ix_analyst_ratings_ticker_date", "analyst_ratings", ["ticker", "date"])
 
     op.create_table(
         "earnings_estimates",
@@ -154,9 +150,7 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("url", name="uq_news_articles_url"),
     )
-    op.create_index(
-        "ix_news_articles_ticker_date", "news_articles", ["ticker", "date"]
-    )
+    op.create_index("ix_news_articles_ticker_date", "news_articles", ["ticker", "date"])
 
     op.create_table(
         "options_metrics",
@@ -204,13 +198,9 @@ def upgrade() -> None:
             nullable=False,
         ),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
-            "ticker", "layer", "date", name="uq_layer_scores_ticker_layer_date"
-        ),
+        sa.UniqueConstraint("ticker", "layer", "date", name="uq_layer_scores_ticker_layer_date"),
     )
-    op.create_index(
-        "ix_layer_scores_ticker_date", "layer_scores", ["ticker", "date"]
-    )
+    op.create_index("ix_layer_scores_ticker_date", "layer_scores", ["ticker", "date"])
 
     op.create_table(
         "decisions",
@@ -240,9 +230,7 @@ def upgrade() -> None:
             server_default=sa.text("'{}'"),
             nullable=False,
         ),
-        sa.Column(
-            "timing_plan_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True
-        ),
+        sa.Column("timing_plan_json", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
         sa.Column("confidence", sa.Numeric(4, 3), nullable=True),
         sa.Column(
             "risk_overrides",
@@ -277,13 +265,9 @@ def upgrade() -> None:
         sa.Column("return_pct", sa.Numeric(8, 4), nullable=False),
         sa.Column("vs_benchmark_pct", sa.Numeric(8, 4), nullable=False),
         sa.Column("hit", sa.Boolean(), nullable=False),
-        sa.ForeignKeyConstraint(
-            ["decision_id"], ["decisions.id"], ondelete="CASCADE"
-        ),
+        sa.ForeignKeyConstraint(["decision_id"], ["decisions.id"], ondelete="CASCADE"),
         sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
-            "decision_id", "days_elapsed", name="uq_outcomes_decision_days"
-        ),
+        sa.UniqueConstraint("decision_id", "days_elapsed", name="uq_outcomes_decision_days"),
     )
     op.create_index("ix_outcomes_decision", "predictions_outcomes", ["decision_id"])
 

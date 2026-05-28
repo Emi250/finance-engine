@@ -166,6 +166,43 @@ class CompanyInfo(BaseModel):
     country: str | None = None
 
 
+class ShortInterest(BaseModel):
+    """Short-interest snapshot from `Ticker.info` keys.
+
+    `short_percent_of_float` is a fraction (0.12 = 12%) per yfinance's
+    convention; `short_ratio` is days-to-cover. Any/all fields can be `None`
+    when Yahoo's snapshot is missing — that's a normal state for thinly
+    covered names and the SPEC §6 short_interest_dynamics signal degrades
+    gracefully to score=0 when missing.
+    """
+
+    ticker: str
+    short_percent_of_float: float | None = None
+    shares_short: int | None = None
+    short_ratio: float | None = None
+
+
+class ValuationInfo(BaseModel):
+    """Valuation snapshot from `Ticker.info` + cashflow statement.
+
+    `free_cash_flow` is the trailing-twelve-months figure when yfinance
+    exposes it directly; otherwise computed as `Operating Cash Flow -
+    Capital Expenditures` from `Ticker.cashflow`. `peg_ratio` prefers
+    `trailingPegRatio` (newer key) and falls back to `pegRatio`.
+
+    All fields are `None`-tolerant — financials with negative or missing
+    earnings (BRK.B, early-stage growth) won't have P/E, and the consuming
+    valuation pillar degrades each signal independently.
+    """
+
+    ticker: str
+    trailing_pe: float | None = None
+    forward_pe: float | None = None
+    peg_ratio: float | None = None
+    market_cap: float | None = None
+    free_cash_flow: float | None = None
+
+
 # ===== Helpers =====
 
 
@@ -580,6 +617,170 @@ class YFinanceSource(AbstractSource):
             k: info.get(k)
             for k in ("longName", "sector", "industry", "marketCap", "currency", "country")
         }
+
+    # ===== Spot price + sector (Risk Management overlay) =====
+
+    async def fetch_current_price(self, ticker: str, *, cache: bool = True) -> float | None:
+        """Latest available close — used by the Risk Management overlay for
+        portfolio valuation. Pulls a short 5d daily window (cached 60s) and
+        returns the last close. None if the ticker has no recent prints."""
+        history = await self.fetch_history(
+            ticker, period="5d", interval="1d", cache=cache, cache_ttl=60
+        )
+        return history.latest_close
+
+    async def fetch_sector(self, ticker: str, *, cache: bool = True) -> str | None:
+        """Sector classification (e.g. 'Technology', 'Financials') for the
+        Risk Management overlay's `max_sector_pct` rule. Wraps
+        `fetch_company_info` which already caches `Ticker.info` for 24h."""
+        try:
+            info = await self.fetch_company_info(ticker, cache=cache)
+        except Exception as exc:  # noqa: BLE001 — degrade to None so the rule can skip
+            self.logger.warning(
+                "sector_lookup_failed",
+                ticker=ticker,
+                error=str(exc)[:200],
+            )
+            return None
+        return info.sector
+
+    # ===== Short interest =====
+
+    async def fetch_short_interest(self, ticker: str, *, cache: bool = True) -> ShortInterest:
+        """Pull short-interest snapshot from `Ticker.info`.
+
+        Yahoo refreshes these fields ~twice a month (in line with FINRA's
+        reporting cadence); 24h cache TTL is fine.
+        """
+        key = self._cache_key("short_interest", {"t": ticker}) if cache else None
+        raw = await self._run_blocking(
+            f"short_interest({ticker})",
+            key,
+            24 * 60 * 60,
+            self._raw_short_interest,
+            ticker,
+        )
+        return ShortInterest(
+            ticker=ticker,
+            short_percent_of_float=raw.get("short_percent_of_float"),
+            shares_short=raw.get("shares_short"),
+            short_ratio=raw.get("short_ratio"),
+        )
+
+    @staticmethod
+    def _raw_short_interest(ticker: str) -> dict[str, Any]:
+        info = yf.Ticker(ticker).info or {}
+        return {
+            "short_percent_of_float": _float_or_none(info.get("shortPercentOfFloat")),
+            "shares_short": _int_or_none(info.get("sharesShort")),
+            "short_ratio": _float_or_none(info.get("shortRatio")),
+        }
+
+    # ===== Valuation =====
+
+    async def fetch_valuation_info(self, ticker: str, *, cache: bool = True) -> ValuationInfo:
+        """Pull P/E, PEG, market cap and FCF.
+
+        Free cash flow is the TTM figure when Yahoo exposes it directly via
+        `Ticker.info['freeCashflow']`; otherwise we compute it from
+        `Ticker.cashflow` as `Operating Cash Flow + Capital Expenditures`
+        (yfinance reports capex as a negative number, so addition is the
+        correct operator).
+        """
+        key = self._cache_key("valuation_info", {"t": ticker}) if cache else None
+        raw = await self._run_blocking(
+            f"valuation_info({ticker})",
+            key,
+            24 * 60 * 60,
+            self._raw_valuation_info,
+            ticker,
+        )
+        return ValuationInfo(
+            ticker=ticker,
+            trailing_pe=raw.get("trailing_pe"),
+            forward_pe=raw.get("forward_pe"),
+            peg_ratio=raw.get("peg_ratio"),
+            market_cap=raw.get("market_cap"),
+            free_cash_flow=raw.get("free_cash_flow"),
+        )
+
+    @staticmethod
+    def _raw_valuation_info(ticker: str) -> dict[str, Any]:
+        t = yf.Ticker(ticker)
+        info = t.info or {}
+
+        peg = _float_or_none(info.get("trailingPegRatio"))
+        if peg is None:
+            peg = _float_or_none(info.get("pegRatio"))
+
+        fcf = _float_or_none(info.get("freeCashflow"))
+        if fcf is None:
+            fcf = YFinanceSource._fcf_from_cashflow(t)
+
+        return {
+            "trailing_pe": _float_or_none(info.get("trailingPE")),
+            "forward_pe": _float_or_none(info.get("forwardPE")),
+            "peg_ratio": peg,
+            "market_cap": _float_or_none(info.get("marketCap")),
+            "free_cash_flow": fcf,
+        }
+
+    @staticmethod
+    def _fcf_from_cashflow(t: Any) -> float | None:
+        """Best-effort FCF from the latest column of `Ticker.cashflow`.
+
+        Tries `Free Cash Flow` first; falls back to `Operating Cash Flow +
+        Capital Expenditures`. Returns `None` when neither path works
+        (financials with empty statements, freshly-IPO'd names without
+        full filings).
+        """
+        try:
+            df = t.cashflow
+        except Exception:  # noqa: BLE001 — yfinance sometimes raises on missing data
+            return None
+        if df is None or df.empty:
+            return None
+        latest_col = df.columns[0]
+        if "Free Cash Flow" in df.index:
+            return _float_or_none(df.at["Free Cash Flow", latest_col])
+        ocf = (
+            _float_or_none(df.at["Operating Cash Flow", latest_col])
+            if "Operating Cash Flow" in df.index
+            else None
+        )
+        capex = (
+            _float_or_none(df.at["Capital Expenditure", latest_col])
+            if "Capital Expenditure" in df.index
+            else None
+        )
+        if ocf is not None and capex is not None:
+            # capex is negative on the cashflow statement (a use of cash),
+            # so OCF + capex == OCF - |capex| == FCF.
+            return ocf + capex
+        return None
+
+    # ===== Options: nearest-expiry put/call ratio =====
+
+    async def fetch_nearest_put_call_ratio(
+        self, ticker: str, *, cache: bool = True
+    ) -> float | None:
+        """Put/call **volume** ratio for the nearest-dated options expiry.
+
+        Returns `None` when:
+          - The ticker has no listed options (small caps, some ETFs)
+          - The chain has zero call volume (avoid div-by-zero)
+        Callers (sentiment_contrarian pillar) treat `None` as
+        "missing data" → score=0 + metadata flag.
+        """
+        try:
+            expirations = await self.fetch_option_expirations(ticker, cache=cache)
+        except Exception as exc:  # noqa: BLE001 — degrade to None on any failure
+            self.logger.warning("options_chain_unavailable", ticker=ticker, error=str(exc)[:200])
+            return None
+        if not expirations:
+            return None
+        chain = await self.fetch_option_chain(ticker, expirations[0], cache=cache)
+        return chain.put_call_volume_ratio
 
     # ===== Convenience: SPEC §5 Layer 1 signals =====
 

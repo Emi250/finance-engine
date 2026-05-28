@@ -98,7 +98,7 @@ async def test_synthesize_macro_regime_calls_gemini_with_correct_config(
     assert kwargs["model"] == settings.gemini_model_reasoning
     assert "synthesis layer" in kwargs["system"].lower()
     assert kwargs["temperature"] == 0.3
-    assert kwargs["max_output_tokens"] == 1500
+    assert kwargs["max_output_tokens"] == 4500
     assert "macro_only" in kwargs["prompt"]
 
 

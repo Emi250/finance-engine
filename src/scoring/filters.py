@@ -10,12 +10,22 @@ The five filters, mapped to what we can actually compute on yfinance today:
 
 | # | SPEC §6 predicate                                       | Implementation             |
 |---|---------------------------------------------------------|----------------------------|
-| 1 | `volume_30d_avg < 5_000_000`                            | yfinance daily history     |
+| 1 | `dollar_volume_30d < $5,000,000`                        | shares × close, yfinance   |
 | 2 | `insider_net_value_30d < -5_000_000`                    | openinsider (stubbed)      |
 | 3 | `eps_revisions_up_pct_90d < 30`                         | proxy: mean EPS estimate   |
 |   |                                                         | dropped >5% in 90d         |
 | 4 | `price < SMA200_weekly AND price < SMA50_weekly`        | yfinance weekly history    |
 | 5 | `market_cap < 500_000_000` (unless small-cap opt-in)    | yfinance `Ticker.info`     |
+
+### Filter 1 — why dollar volume, not share volume
+
+Liquidity in the market that matters is **money traded**, not shares. The
+previous implementation tested `shares_30d_avg < 5,000,000`, which fired
+incorrectly on high-priced names: MELI at ~$1,650 with ~600k daily shares
+traded is ~$1B of daily flow — perfectly liquid for any retail-scale
+position — but the share-count filter eliminated it. Switching to
+`shares_avg × close` removes that false positive while keeping genuinely
+illiquid names (small share counts at small prices) on the kill list.
 
 ### Filter 3 deviation (yfinance limitation)
 
@@ -90,11 +100,29 @@ class TickerFilterInput(BaseModel):
 # ===== Per-filter predicates =====
 
 
-def filter_low_volume(t: TickerFilterInput) -> FilterResult:
-    if t.volume_30d_avg is None:
+DOLLAR_VOLUME_FLOOR_USD: float = 5_000_000.0
+
+
+def filter_low_dollar_volume(t: TickerFilterInput) -> FilterResult:
+    """If 30d-avg **dollar** volume < $5M → eliminate (true liquidity check).
+
+    Was previously `shares_30d_avg < 5,000,000`, which fails on high-priced
+    names like MELI / BRK.B that are perfectly liquid in dollar terms. The
+    new formula is `volume_30d_avg (shares) × price (close)` per SPEC's
+    intent — what we care about is whether we can transact at our position
+    size without moving the tape.
+
+    Missing either input → filter skipped (conservative-on-data, same as
+    the rest of this module).
+    """
+    if t.volume_30d_avg is None or t.price is None:
         return None, None
-    if t.volume_30d_avg < 5_000_000:
-        return False, f"volume_30d_avg {t.volume_30d_avg:,.0f} < 5,000,000"
+    dollar_volume = t.volume_30d_avg * t.price
+    if dollar_volume < DOLLAR_VOLUME_FLOOR_USD:
+        return False, (
+            f"dollar_volume_30d ${dollar_volume:,.0f} < ${DOLLAR_VOLUME_FLOOR_USD:,.0f} "
+            f"(shares_avg {t.volume_30d_avg:,.0f} × price ${t.price:,.2f})"
+        )
     return True, None
 
 
@@ -102,9 +130,7 @@ def filter_insider_mass_selling(t: TickerFilterInput) -> FilterResult:
     if t.insider_net_value_30d is None:
         return None, None
     if t.insider_net_value_30d < -5_000_000:
-        return False, (
-            f"insider_net_value_30d ${t.insider_net_value_30d:,.0f} < -$5,000,000"
-        )
+        return False, (f"insider_net_value_30d ${t.insider_net_value_30d:,.0f} < -$5,000,000")
     return True, None
 
 
@@ -145,9 +171,7 @@ def filter_smallcap(t: TickerFilterInput) -> FilterResult:
     if t.small_cap_opt_in:
         return True, None
     if t.market_cap < 500_000_000:
-        return False, (
-            f"market_cap ${t.market_cap:,.0f} < $500,000,000 (no opt-in)"
-        )
+        return False, (f"market_cap ${t.market_cap:,.0f} < $500,000,000 (no opt-in)")
     return True, None
 
 
@@ -160,9 +184,9 @@ class FilterRule:
 
 ELIMINATING_FILTERS: tuple[FilterRule, ...] = (
     FilterRule(
-        name="low_volume_30d",
-        description="volume_30d_avg < 5,000,000",
-        predicate=filter_low_volume,
+        name="low_dollar_volume_30d",
+        description="dollar_volume_30d (shares × close) < $5,000,000",
+        predicate=filter_low_dollar_volume,
     ),
     FilterRule(
         name="insider_mass_selling_30d",
@@ -231,6 +255,7 @@ def apply_filters(
 
 
 __all__ = [
+    "DOLLAR_VOLUME_FLOOR_USD",
     "ELIMINATING_FILTERS",
     "FilterResult",
     "FilterRule",
@@ -238,7 +263,7 @@ __all__ = [
     "apply_filters",
     "filter_eps_estimate_dropping",
     "filter_insider_mass_selling",
-    "filter_low_volume",
+    "filter_low_dollar_volume",
     "filter_smallcap",
     "filter_weekly_downtrend",
 ]

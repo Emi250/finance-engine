@@ -14,6 +14,14 @@ Notas Gemini vs Claude:
 - Gemini puede halucinar números → grounding constraint reforzado
 """
 
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.scoring.base import Decision
+
+
 SYNTHESIS_SYSTEM_PROMPT = """\
 <role>
 You are the synthesis layer of a deterministic investment decision engine.
@@ -60,7 +68,14 @@ Order is fixed. No additional sections. No closing remarks.
 
 **Confianza**: [Alta / Media / Baja]. [Una oración justificando].
 
-Stop after "Confianza". NO closing remarks. NO "espero que esto ayude". NO siguiente paso.
+Stop after "Confianza" UNLESS `<risk_overrides>` in the input contains entries
+whose `new_action ≠ original_action`. In that case, and ONLY in that case,
+append on a NEW line at the very end (after "Confianza"):
+
+**Ajuste de Risk Management:** [una oración explicando el motivo del override
+basado en el campo `reason` del override. NO inventes nuevas razones.]
+
+NO closing remarks. NO "espero que esto ayude". NO siguiente paso.
 </format_lock>
 
 <style>
@@ -122,7 +137,7 @@ Follow the format_lock EXACTLY. Section headers, order, and stopping point are N
 """
 
 
-def format_decision_context(decision, raw_signals: dict) -> str:
+def format_decision_context(decision: Decision, raw_signals: dict[str, object]) -> str:
     """Formats user message content for the synthesis prompt."""
     from textwrap import dedent
 
@@ -138,6 +153,16 @@ def format_decision_context(decision, raw_signals: dict) -> str:
 
     raw_signals_text = "\n".join(f"  {k}: {v}" for k, v in raw_signals.items())
 
+    if decision.risk_overrides:
+        overrides_text = "\n".join(
+            f"  - rule={ov.rule} original_action={ov.original_action.value} "
+            f"new_action={ov.new_action.value} reason={ov.reason!r}"
+            for ov in decision.risk_overrides
+        )
+        risk_block = f"\n<risk_overrides>\n{overrides_text}\n</risk_overrides>\n"
+    else:
+        risk_block = ""
+
     return dedent(f"""
         <ticker>{decision.ticker}</ticker>
         <action>{decision.action.value}</action>
@@ -151,6 +176,6 @@ def format_decision_context(decision, raw_signals: dict) -> str:
         <raw_signals_summary>
         {raw_signals_text}
         </raw_signals_summary>
-
+        {risk_block}
         Generá la síntesis siguiendo el FORMAT LOCK exacto del system prompt.
     """).strip()

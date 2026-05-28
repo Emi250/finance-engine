@@ -20,8 +20,6 @@ from src.scoring.layer2_selection import (
     VALUATION_PILLAR_WEIGHT,
     compute_analyst_filtered,
     compute_layer2,
-    compute_sentiment_contrarian,
-    compute_valuation,
 )
 from src.sources.yfinance_src import (
     CompanyInfo,
@@ -31,6 +29,8 @@ from src.sources.yfinance_src import (
     PriceHistory,
     PricePoint,
     QuarterlyRevenue,
+    ShortInterest,
+    ValuationInfo,
 )
 
 NOW = datetime(2026, 5, 25, 12, 0, tzinfo=UTC)
@@ -72,9 +72,7 @@ def _weekly(close: float, n: int = 260) -> PriceHistory:
 
 
 def _good_eps_trend() -> EpsTrend:
-    return EpsTrend(
-        ticker="X", current_q_estimate=1.65, current_q_estimate_90d_ago=1.50
-    )
+    return EpsTrend(ticker="X", current_q_estimate=1.65, current_q_estimate_90d_ago=1.50)
 
 
 def _good_earnings() -> EarningsHistory:
@@ -112,19 +110,21 @@ def _make_yfin_stub(
     eps_trend: EpsTrend | None = None,
     earnings: EarningsHistory | None = None,
     revenue: QuarterlyRevenue | None = None,
+    short_interest: ShortInterest | None = None,
+    valuation_info: ValuationInfo | None = None,
+    put_call_ratio: float | None = None,
 ) -> MagicMock:
     stub = MagicMock()
     stub.fetch_history = AsyncMock(
-        side_effect=lambda ticker, period, interval, **kw: daily
-        if interval == "1d"
-        else weekly
+        side_effect=lambda ticker, period, interval, **kw: daily if interval == "1d" else weekly
     )
-    stub.fetch_company_info = AsyncMock(
-        return_value=CompanyInfo(ticker="X", market_cap=info_mc)
-    )
+    stub.fetch_company_info = AsyncMock(return_value=CompanyInfo(ticker="X", market_cap=info_mc))
     stub.fetch_eps_trend = AsyncMock(return_value=eps_trend or _good_eps_trend())
     stub.fetch_earnings_history = AsyncMock(return_value=earnings or _good_earnings())
     stub.fetch_quarterly_revenue = AsyncMock(return_value=revenue or _good_revenue())
+    stub.fetch_short_interest = AsyncMock(return_value=short_interest or ShortInterest(ticker="X"))
+    stub.fetch_valuation_info = AsyncMock(return_value=valuation_info or ValuationInfo(ticker="X"))
+    stub.fetch_nearest_put_call_ratio = AsyncMock(return_value=put_call_ratio)
     return stub
 
 
@@ -145,24 +145,9 @@ def test_stub_analyst_filtered_marked() -> None:
     assert p.metadata["status"] == "stub"
 
 
-def test_stub_sentiment_contrarian_marked() -> None:
-    p = compute_sentiment_contrarian("MSFT")
-    assert p.pillar == "sentiment_contrarian"
-    assert p.weight == SENTIMENT_CONTRARIAN_PILLAR_WEIGHT == 0.15
-    assert p.metadata["status"] == "stub"
-
-
-def test_stub_valuation_marked() -> None:
-    p = compute_valuation("MSFT")
-    assert p.pillar == "valuation"
-    assert p.weight == VALUATION_PILLAR_WEIGHT == 0.10
-    assert p.metadata["status"] == "stub"
-
-
-def test_stub_weights_plus_active_weights_sum_to_one() -> None:
-    """Smart_money (0.30) + earnings (0.30) + stubs (0.15+0.15+0.10) = 1.0.
-
-    This is the invariant the aggregator relies on for weighted sums.
+def test_pillar_weight_constants_sum_to_one() -> None:
+    """Smart_money (0.30) + earnings (0.30) + analyst (0.15) + sentiment (0.15)
+    + valuation (0.10) = 1.0. This is the invariant the aggregator relies on.
     """
     total = (
         0.30  # smart_money
@@ -209,26 +194,27 @@ async def test_etf_bypass_case_insensitive() -> None:
 
 
 @pytest.mark.asyncio
-async def test_low_volume_eliminates_with_sentinel() -> None:
-    """volume 1M < 5M floor → eliminated → score -3."""
-    yfin = _make_yfin_stub(
-        daily=_daily(100, 1_000_000), weekly=_weekly(100, n=260)
-    )
+async def test_low_dollar_volume_eliminates_with_sentinel() -> None:
+    """Dollar volume below $5M floor → eliminated → score -3.
+
+    Sizing: 1M shares × $2 = $2M dollar volume — below the $5M floor.
+    (Plain low-share-volume on a high-priced name no longer fires; that's
+    the whole point of the dollar-volume rule.)
+    """
+    yfin = _make_yfin_stub(daily=_daily(2.0, 1_000_000), weekly=_weekly(2.0, n=260))
     insider = _make_openinsider_stub()
     layer = await compute_layer2("MSFT", yfin=yfin, openinsider=insider, as_of=NOW)
     assert layer.score == LAYER2_ELIMINATED_SENTINEL == -3.0
     assert layer.metadata["eliminated"] is True
     assert layer.pillars == []
-    assert any("volume_30d_avg" in r for r in layer.metadata["reasons"])
+    assert any("dollar_volume_30d" in r for r in layer.metadata["reasons"])
 
 
 @pytest.mark.asyncio
 async def test_weekly_downtrend_eliminates_with_sentinel() -> None:
     """Price below both SMAs (downtrend) → eliminated."""
     # Daily close at low, weekly history at HIGH, so SMAs are well above price.
-    yfin = _make_yfin_stub(
-        daily=_daily(50.0, 10_000_000), weekly=_weekly(200.0, n=260)
-    )
+    yfin = _make_yfin_stub(daily=_daily(50.0, 10_000_000), weekly=_weekly(200.0, n=260))
     insider = _make_openinsider_stub()
     layer = await compute_layer2("MSFT", yfin=yfin, openinsider=insider, as_of=NOW)
     assert layer.score == LAYER2_ELIMINATED_SENTINEL
@@ -238,9 +224,7 @@ async def test_weekly_downtrend_eliminates_with_sentinel() -> None:
 @pytest.mark.asyncio
 async def test_eps_estimate_dropping_eliminates() -> None:
     """Filter 3: mean EPS estimate dropped >5% in 90d → -3 sentinel."""
-    bad_trend = EpsTrend(
-        ticker="MSFT", current_q_estimate=0.85, current_q_estimate_90d_ago=1.00
-    )
+    bad_trend = EpsTrend(ticker="MSFT", current_q_estimate=0.85, current_q_estimate_90d_ago=1.00)
     yfin = _make_yfin_stub(
         daily=_daily(100.0, 10_000_000),
         weekly=_weekly(100.0),
@@ -258,8 +242,10 @@ async def test_eliminated_ticker_does_not_compute_pillars() -> None:
 
     `eps_trend` IS fetched before filters now (filter #3 needs it), so
     only the remaining earnings inputs must stay unfetched.
+
+    Sizing: 1M shares × $2 = $2M dollar volume → below the $5M floor.
     """
-    yfin = _make_yfin_stub(daily=_daily(100, 1_000_000), weekly=_weekly(100))
+    yfin = _make_yfin_stub(daily=_daily(2.0, 1_000_000), weekly=_weekly(2.0))
     insider = _make_openinsider_stub()
     await compute_layer2("MSFT", yfin=yfin, openinsider=insider, as_of=NOW)
     # eps_trend IS fetched (filter input).
@@ -290,9 +276,9 @@ async def test_healthy_ticker_computes_5_pillars() -> None:
         "sentiment_contrarian",
         "valuation",
     }
-    # 2 active, 3 stubbed
-    assert layer.metadata["pillars_active"] == 2
-    assert layer.metadata["pillars_stubbed"] == 3
+    # 4 active (smart_money, earnings, sentiment, valuation), 1 stubbed (analyst_filtered)
+    assert layer.metadata["pillars_active"] == 4
+    assert layer.metadata["pillars_stubbed"] == 1
 
 
 @pytest.mark.asyncio

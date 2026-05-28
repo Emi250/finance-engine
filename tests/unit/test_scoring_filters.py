@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import pytest
 from src.scoring.filters import (
+    DOLLAR_VOLUME_FLOOR_USD,
     ELIMINATING_FILTERS,
     TickerFilterInput,
     apply_filters,
     filter_eps_estimate_dropping,
+    filter_low_dollar_volume,
 )
 from src.sources.yfinance_src import EpsTrend
 
@@ -45,7 +47,7 @@ def _passing_input(**overrides: object) -> TickerFilterInput:
 def test_exactly_five_filters_per_spec() -> None:
     assert len(ELIMINATING_FILTERS) == 5
     assert {r.name for r in ELIMINATING_FILTERS} == {
-        "low_volume_30d",
+        "low_dollar_volume_30d",
         "insider_mass_selling_30d",
         "eps_estimate_dropping_90d",
         "weekly_downtrend",
@@ -65,17 +67,75 @@ def test_passing_ticker_returns_true_no_reasons() -> None:
 # ===== Per-filter failure cases =====
 
 
-def test_low_volume_fails() -> None:
-    passes, reasons = apply_filters(_passing_input(volume_30d_avg=4_999_999))
-    assert passes is False
-    assert any("volume_30d_avg" in r for r in reasons)
+def test_high_priced_low_share_volume_now_passes() -> None:
+    """MELI-shaped case: ~600k shares/day × ~$1,650 ≈ $1B dollar volume.
 
-
-def test_volume_at_threshold_passes() -> None:
-    # Filter is strict `<`, so exactly 5_000_000 passes.
-    passes, reasons = apply_filters(_passing_input(volume_30d_avg=5_000_000))
+    Under the old `shares < 5M` rule this would have been eliminated. Under
+    the dollar-volume rule it's *clearly* liquid and survives.
+    """
+    passes, reasons = apply_filters(_passing_input(volume_30d_avg=600_000, price=1_650.0))
     assert passes is True
     assert reasons == []
+
+
+def test_brkb_shape_high_price_modest_shares_passes() -> None:
+    """BRK.B-shaped case: ~3M shares/day × ~$450 ≈ $1.35B → passes easily."""
+    passes, reasons = apply_filters(_passing_input(volume_30d_avg=3_000_000, price=450.0))
+    assert passes is True
+    assert reasons == []
+
+
+def test_genuinely_illiquid_still_eliminated() -> None:
+    """Low shares AND low price → real liquidity problem, must still fire.
+
+    200k shares/day × $4 ≈ $800k dollar volume — well below the $5M floor.
+    """
+    passes, reasons = apply_filters(_passing_input(volume_30d_avg=200_000, price=4.0))
+    assert passes is False
+    assert any("dollar_volume_30d" in r for r in reasons)
+    # The reason should carry the actual dollar figure for auditability.
+    assert any("$800,000" in r for r in reasons)
+
+
+def test_dollar_volume_at_threshold_passes() -> None:
+    """Strict `<` floor: exactly $5M passes.
+
+    `_passing_input` carries price=400 / sma50_w=380 / sma200_w=350 by
+    default. Overriding `price` invalidates that geometry, so we override
+    the SMAs to match the new price (avoids tripping the downtrend filter).
+    """
+    # 12_500 shares × $400 = $5,000,000 exactly.
+    passes, reasons = apply_filters(_passing_input(volume_30d_avg=12_500))
+    assert passes is True
+    assert reasons == []
+
+
+def test_dollar_volume_just_below_threshold_fails() -> None:
+    # 12_499 shares × $400 = $4,999,600.
+    passes, reasons = apply_filters(_passing_input(volume_30d_avg=12_499))
+    assert passes is False
+    assert any("dollar_volume_30d" in r for r in reasons)
+
+
+def test_filter_low_dollar_volume_direct_call() -> None:
+    """Public-API contract check for the predicate itself."""
+    # Failing case — reason carries dollar figure.
+    passes, reason = filter_low_dollar_volume(_passing_input(volume_30d_avg=10_000, price=10.0))
+    assert passes is False
+    assert reason is not None and "dollar_volume_30d" in reason and "$100,000" in reason
+
+    # Passing case — high-priced name with modest share volume.
+    passes, reason = filter_low_dollar_volume(_passing_input(volume_30d_avg=600_000, price=1_650.0))
+    assert passes is True
+    assert reason is None
+
+    # Skip case — missing price even if shares are present.
+    passes, reason = filter_low_dollar_volume(_passing_input(volume_30d_avg=10_000_000, price=None))
+    assert passes is None
+    assert reason is None
+
+    # Floor constant is what we documented.
+    assert DOLLAR_VOLUME_FLOOR_USD == 5_000_000.0
 
 
 def test_insider_mass_selling_fails() -> None:
@@ -94,18 +154,14 @@ def test_insider_at_threshold_passes() -> None:
 
 def test_eps_estimate_strong_drop_fails() -> None:
     """current 1.40 vs 90d ago 1.50 → -6.7% → eliminate."""
-    passes, reasons = apply_filters(
-        _passing_input(eps_trend=_eps_trend(1.40, 1.50))
-    )
+    passes, reasons = apply_filters(_passing_input(eps_trend=_eps_trend(1.40, 1.50)))
     assert passes is False
     assert any("EPS estimate dropped" in r for r in reasons)
 
 
 def test_eps_estimate_mild_drop_passes() -> None:
     """current 1.45 vs 90d ago 1.50 → -3.3% → within tolerance."""
-    passes, reasons = apply_filters(
-        _passing_input(eps_trend=_eps_trend(1.45, 1.50))
-    )
+    passes, reasons = apply_filters(_passing_input(eps_trend=_eps_trend(1.45, 1.50)))
     assert passes is True
     assert reasons == []
 
@@ -134,9 +190,7 @@ def test_eps_estimate_missing_eps_trend_skips_filter() -> None:
 
 def test_eps_estimate_missing_values_inside_eps_trend_skips_filter() -> None:
     """Missing `current_q_estimate` or `90d_ago` → filter skipped."""
-    passes, reasons = apply_filters(
-        _passing_input(eps_trend=_eps_trend(None, 1.50))
-    )
+    passes, reasons = apply_filters(_passing_input(eps_trend=_eps_trend(None, 1.50)))
     assert passes is True
     assert reasons == []
 
@@ -151,16 +205,12 @@ def test_eps_estimate_zero_baseline_skips_filter() -> None:
 def test_filter_eps_estimate_dropping_direct_call() -> None:
     """Sanity-check the new predicate's public-API contract directly."""
     # Failing case — reason string should carry the actual pct.
-    passes, reason = filter_eps_estimate_dropping(
-        _passing_input(eps_trend=_eps_trend(0.85, 1.0))
-    )
+    passes, reason = filter_eps_estimate_dropping(_passing_input(eps_trend=_eps_trend(0.85, 1.0)))
     assert passes is False
     assert reason is not None and "-15" in reason and "90d" in reason
 
     # Passing case — no reason.
-    passes, reason = filter_eps_estimate_dropping(
-        _passing_input(eps_trend=_eps_trend(1.10, 1.0))
-    )
+    passes, reason = filter_eps_estimate_dropping(_passing_input(eps_trend=_eps_trend(1.10, 1.0)))
     assert passes is True
     assert reason is None
 
@@ -194,9 +244,7 @@ def test_weekly_downtrend_passes_when_above_sma50_only() -> None:
 
 
 def test_smallcap_excluded_by_default() -> None:
-    passes, reasons = apply_filters(
-        _passing_input(market_cap=499_000_000, small_cap_opt_in=False)
-    )
+    passes, reasons = apply_filters(_passing_input(market_cap=499_000_000, small_cap_opt_in=False))
     assert passes is False
     assert any("market_cap" in r for r in reasons)
 
@@ -218,17 +266,24 @@ def test_smallcap_allowed_with_opt_in() -> None:
 
 
 def test_multiple_failures_are_all_reported() -> None:
+    """3 simultaneous failures: dollar volume + EPS drop + weekly downtrend.
+
+    Sizing: 100k shares × $20 = $2M dollar volume → below the $5M floor.
+    """
     passes, reasons = apply_filters(
         _passing_input(
-            volume_30d_avg=1_000_000,
+            volume_30d_avg=100_000,
             eps_trend=_eps_trend(0.80, 1.0),  # -20% drop
-            price=200.0,
-            sma50_weekly=220.0,
-            sma200_weekly=250.0,
+            price=20.0,
+            sma50_weekly=22.0,
+            sma200_weekly=25.0,
         )
     )
     assert passes is False
     assert len(reasons) == 3
+    assert any("dollar_volume_30d" in r for r in reasons)
+    assert any("EPS estimate dropped" in r for r in reasons)
+    assert any("SMA" in r for r in reasons)
 
 
 # ===== Missing data (None) — filter skipped, not failed =====
@@ -236,6 +291,15 @@ def test_multiple_failures_are_all_reported() -> None:
 
 def test_missing_volume_skips_filter() -> None:
     passes, reasons = apply_filters(_passing_input(volume_30d_avg=None))
+    assert passes is True
+    assert reasons == []
+
+
+def test_missing_price_skips_dollar_volume_filter() -> None:
+    """Dollar-volume rule needs *both* inputs; either missing → skip, not fail."""
+    passes, reasons = apply_filters(_passing_input(price=None))
+    # Note: this also skips the weekly_downtrend filter (which also needs price),
+    # but neither should *fail* — the ticker survives on a conservative-on-data basis.
     assert passes is True
     assert reasons == []
 

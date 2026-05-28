@@ -88,3 +88,4 @@ Special handling:
 
 - yfinance no expone analyst counts → eps_revisions filter usa "% cambio en mean EPS estimate" como proxy. Migrar a FMP/TipRanks cuando esté disponible para conteo real de revisions up/down.
 - Filtros weekly_downtrend usan SMA en timeframe semanal (SMA50_weekly = 50 semanas, no 50 días). Esto es intencional y refleja el spec.
+- Filtros de volumen SIEMPRE en dollar volume (close × shares), nunca shares puras. High-priced stocks fallarían incorrectamente si se mide en shares.

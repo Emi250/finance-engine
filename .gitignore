@@ -49,6 +49,7 @@ pnpm-debug.log*
 # ===== Local cache & data =====
 cache/*
 !cache/.gitkeep
+.data/
 *.db
 *.sqlite
 *.sqlite3

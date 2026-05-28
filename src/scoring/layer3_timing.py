@@ -158,9 +158,7 @@ def _build_signal(
     )
 
 
-def compute_support_resistance_distance(
-    daily: PriceHistory, as_of: datetime
-) -> Signal:
+def compute_support_resistance_distance(daily: PriceHistory, as_of: datetime) -> Signal:
     """Score price location vs daily SMA50 and SMA200 (SPEC §7).
 
     Logic (user-supplied):
@@ -366,9 +364,7 @@ def compute_options_skew(as_of: datetime) -> Signal:
 # ===== Aggregator =====
 
 
-def aggregate_layer3(
-    signals: list[Signal], as_of: datetime
-) -> LayerScore:
+def aggregate_layer3(signals: list[Signal], as_of: datetime) -> LayerScore:
     """Build the Layer 3 `LayerScore` from the 5 signals (no renormalization).
 
     Wraps the signals in a single `timing` pillar (mirrors Layer 1's shape).

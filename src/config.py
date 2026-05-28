@@ -32,9 +32,7 @@ class Settings(BaseSettings):
     database_url: str = (
         "postgresql+asyncpg://investment:investment@localhost:5432/investment_engine"
     )
-    database_url_sync: str = (
-        "postgresql://investment:investment@localhost:5432/investment_engine"
-    )
+    database_url_sync: str = "postgresql://investment:investment@localhost:5432/investment_engine"
 
     # === Cache ===
     cache_dir: str = "./cache"
@@ -48,6 +46,13 @@ class Settings(BaseSettings):
     app_env: str = "dev"
     log_level: str = "INFO"
     timezone: str = "America/Santiago"
+
+    # === Risk Management (SPEC §11) ===
+    max_position_pct: float = 10.0
+    max_sector_pct: float = 30.0
+    max_correlated_pct: float = 40.0
+    min_cash_pct: float = 10.0
+    stop_loss_pct: float = -15.0
 
     # === Universe (comma-separated) ===
     tier_1_tickers: str = "MSFT,TSM,SPY,MELI,BRK.B,COST"

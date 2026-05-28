@@ -50,15 +50,21 @@ import structlog
 from src.config import settings
 from src.scoring.base import LayerScore, PillarScore, Signal
 from src.scoring.filters import TickerFilterInput, apply_filters
+from src.sources.base import SourceError
+from src.sources.google_trends import TrendSeries
 from src.sources.openinsider import InsiderTransaction
 from src.sources.yfinance_src import (
     EarningsHistory,
     EpsTrend,
     PriceHistory,
     QuarterlyRevenue,
+    ShortInterest,
+    ValuationInfo,
 )
 
 if TYPE_CHECKING:
+    from src.sources.fred import FredSource
+    from src.sources.google_trends import GoogleTrendsSource
     from src.sources.openinsider import OpenInsiderSource
     from src.sources.yfinance_src import YFinanceSource
 
@@ -530,41 +536,490 @@ def compute_analyst_filtered(ticker: str) -> PillarScore:
     )
 
 
-def compute_sentiment_contrarian(ticker: str) -> PillarScore:
-    """Stub for the sentiment_contrarian pillar (SPEC §6).
+# =====================================================================
+# sentiment_contrarian pillar (SPEC §6) — weight 0.15 inside Layer 2
+# =====================================================================
+#
+# 4 signals (SPEC §6). The fourth (social_sentiment_zscore, Reddit/X) is
+# left as an explicit stub — its weight is held at 0.0 so the three real
+# signals re-normalize cleanly.
+#
+# | Signal                  | Weight | Notes                              |
+# |-------------------------|--------|------------------------------------|
+# | google_trends_extreme   | 0.40   | pytrends — 52-week percentile      |
+# | short_interest_dynamics | 0.45   | yfinance .info + insider context   |
+# | put_call_ratio          | 0.15   | yfinance options chain (nearest)   |
+# | social_sentiment_zscore | 0.00   | stub — Reddit/X integration post-MVP |
+#
+# The base direction is *contrarian*: extreme bullish positioning
+# (retail-heavy Google Trends, very low put/call ratio = call-buying
+# euphoria) is bearish; extreme bearish positioning is bullish. The one
+# non-contrarian inversion is the squeeze setup in `short_interest_dynamics`
+# — high short-interest combined with insider buying is bullish (smart
+# money is taking the other side of an exposed crowd).
 
-    Needs Google Trends + put/call ratio time series + retail-sentiment
-    indicators (AAII survey, social-media bullishness). Not blocked on a
-    single source but on the orchestration to assemble + normalize them.
+SENTIMENT_CONTRARIAN_WEIGHTS: dict[str, float] = {
+    "google_trends_extreme": 0.40,
+    "short_interest_dynamics": 0.45,
+    "put_call_ratio": 0.15,
+    "social_sentiment_zscore": 0.00,
+}
+assert abs(sum(SENTIMENT_CONTRARIAN_WEIGHTS.values()) - 1.0) < 1e-9, (
+    "sentiment_contrarian signal weights must sum to 1.0"
+)
+
+
+def _google_trends_score(
+    trend: TrendSeries | None,
+) -> tuple[float, float | None, dict[str, object]]:
+    """Score `google_trends_extreme` from a 52-week percentile rank.
+
+    Returns (score, latest_pct_or_None, metadata). Contrarian:
+      >85 → -2 ; 70–85 → -1 ; 30–70 → 0 ; 15–30 → +1 ; <15 → +2.
     """
-    return PillarScore(
-        pillar="sentiment_contrarian",
-        score=0.0,
-        weight=SENTIMENT_CONTRARIAN_PILLAR_WEIGHT,
-        signals=[],
-        metadata={
-            "status": "stub",
-            "reason": "requires Google Trends + put/call + AAII ingestion, post-MVP",
+    if trend is None:
+        return (
+            0.0,
+            None,
+            {
+                "missing_data": True,
+                "google_trends_unavailable": True,
+                "reason": "google_trends fetch failed after retries",
+            },
+        )
+    pct = trend.latest_percentile
+    if pct is None:
+        return (
+            0.0,
+            None,
+            {
+                "missing_data": True,
+                "reason": "insufficient google_trends history for percentile",
+                "values_count": len(trend.weekly_values),
+            },
+        )
+    if pct > 85.0:
+        score = -2.0
+    elif pct > 70.0:
+        score = -1.0
+    elif pct >= 30.0:
+        score = 0.0
+    elif pct >= 15.0:
+        score = 1.0
+    else:
+        score = 2.0
+
+    return (
+        score,
+        pct,
+        {
+            "percentile_52w": pct,
+            "latest_value": trend.latest,
+            "keyword": trend.keyword,
+            "weeks_in_window": len(trend.weekly_values),
         },
     )
 
 
-def compute_valuation(ticker: str) -> PillarScore:
-    """Stub for the valuation pillar (SPEC §6).
+def _short_interest_score(
+    short: ShortInterest,
+    has_insider_buying: bool,
+) -> tuple[float, float | None, dict[str, object]]:
+    """Score `short_interest_dynamics`.
 
-    Needs sector-relative P/E, EV/EBITDA, and historical-z-score context.
-    yfinance exposes ratios via `Ticker.info` but the sector medians /
-    historical bands need separate caching. Deferred to keep the MVP lean.
+    SPEC §6 logic (combined with smart_money context):
+      - SI > 15% float AND insider buying → +2 (squeeze setup)
+      - SI > 15% float, no insider buying → -1
+      - 5–15% → 0 (normal)
+      - <5% → 0 (no actionable signal)
     """
+    if short.short_percent_of_float is None:
+        return (
+            0.0,
+            None,
+            {
+                "missing_data": True,
+                "reason": "yfinance shortPercentOfFloat missing",
+            },
+        )
+
+    pct_float = short.short_percent_of_float * 100.0  # 0.12 → 12 (%)
+    if pct_float > 15.0 and has_insider_buying:
+        score = 2.0
+        rationale = "squeeze_setup_high_short_plus_insider_buying"
+    elif pct_float > 15.0:
+        score = -1.0
+        rationale = "high_short_no_insider_support"
+    elif pct_float >= 5.0:
+        score = 0.0
+        rationale = "moderate_short_neutral"
+    else:
+        score = 0.0
+        rationale = "low_short_no_signal"
+
+    return (
+        score,
+        pct_float,
+        {
+            "short_percent_of_float_pct": pct_float,
+            "shares_short": short.shares_short,
+            "days_to_cover": short.short_ratio,
+            "has_insider_buying_90d": has_insider_buying,
+            "rationale": rationale,
+        },
+    )
+
+
+def _put_call_score(
+    ratio: float | None,
+) -> tuple[float, float | None, dict[str, object]]:
+    """Score `put_call_ratio` (volume, nearest expiry).
+
+    Contrarian:
+      >1.5 → +1 (fear extreme — buy the fear)
+      0.8–1.5 → 0 (normal)
+      0.5–0.8 → 0
+      <0.5 → -1 (call-buying euphoria — fade it)
+    """
+    if ratio is None:
+        return (
+            0.0,
+            None,
+            {
+                "missing_data": True,
+                "reason": "no options chain volume available",
+            },
+        )
+    if ratio > 1.5:
+        score = 1.0
+    elif ratio < 0.5:
+        score = -1.0
+    else:
+        score = 0.0
+    return score, ratio, {"put_call_volume_ratio": ratio}
+
+
+def _has_insider_buying(transactions: list[InsiderTransaction], as_of: date) -> bool:
+    """Any distinct insider purchase ('P') inside the last 90 days?"""
+    window_start = as_of - timedelta(days=INSIDER_LOOKBACK_DAYS)
+    return any(window_start <= t.date <= as_of and _is_buy(t) for t in transactions)
+
+
+def _etf_skip_pillar_generic(pillar_name: str, ticker: str, weight: float) -> PillarScore:
+    """ETF defense: any per-name fundamental pillar returns 0/0 for ETFs."""
     return PillarScore(
-        pillar="valuation",
+        pillar=pillar_name,
         score=0.0,
-        weight=VALUATION_PILLAR_WEIGHT,
+        weight=0.0,
         signals=[],
         metadata={
-            "status": "stub",
-            "reason": "requires sector-relative ratios + historical bands, post-MVP",
+            "skipped": True,
+            "reason": f"ETF ({ticker.upper()}) — {pillar_name} pillar skipped",
+            "nominal_weight": weight,
         },
+    )
+
+
+def compute_sentiment_contrarian(
+    ticker: str,
+    *,
+    trend: TrendSeries | None,
+    short_interest: ShortInterest,
+    put_call_ratio: float | None,
+    insider_transactions: list[InsiderTransaction],
+    as_of: datetime,
+) -> PillarScore:
+    """Compute the sentiment_contrarian `PillarScore` for one ticker (SPEC §6).
+
+    `trend=None` means the pytrends fetch failed (post-retry) — the
+    google_trends_extreme signal degrades to score=0 with a
+    `google_trends_unavailable` metadata flag.
+
+    `insider_transactions` is the SAME 90d list the smart_money pillar
+    consumes — passed in so we don't double-fetch from OpenInsider. We
+    only need it for the squeeze-setup detection in short_interest.
+
+    ETFs (SPY, XLE) return score=0, weight=0 (the aggregator already
+    bypasses Layer 2 for ETFs before reaching here; this is defensive).
+    """
+    if ticker.upper() in {t.upper() for t in settings.etf_list}:
+        logger.info("sentiment_contrarian_etf_skip", ticker=ticker.upper())
+        return _etf_skip_pillar_generic(
+            "sentiment_contrarian", ticker, SENTIMENT_CONTRARIAN_PILLAR_WEIGHT
+        )
+
+    gt_score, gt_value, gt_meta = _google_trends_score(trend)
+    si_score, si_value, si_meta = _short_interest_score(
+        short_interest,
+        has_insider_buying=_has_insider_buying(insider_transactions, as_of.date()),
+    )
+    pc_score, pc_value, pc_meta = _put_call_score(put_call_ratio)
+
+    signals = [
+        _build_signal(
+            name="google_trends_extreme",
+            value=float(gt_value) if gt_value is not None else 0.0,
+            score=gt_score,
+            weight=SENTIMENT_CONTRARIAN_WEIGHTS["google_trends_extreme"],
+            source="pytrends",
+            timestamp=as_of,
+            metadata=gt_meta,
+        ),
+        _build_signal(
+            name="short_interest_dynamics",
+            value=float(si_value) if si_value is not None else 0.0,
+            score=si_score,
+            weight=SENTIMENT_CONTRARIAN_WEIGHTS["short_interest_dynamics"],
+            source="yfinance:info",
+            timestamp=as_of,
+            metadata=si_meta,
+        ),
+        _build_signal(
+            name="put_call_ratio",
+            value=float(pc_value) if pc_value is not None else 0.0,
+            score=pc_score,
+            weight=SENTIMENT_CONTRARIAN_WEIGHTS["put_call_ratio"],
+            source="yfinance:option_chain",
+            timestamp=as_of,
+            metadata=pc_meta,
+        ),
+        _build_signal(
+            name="social_sentiment_zscore",
+            value=0.0,
+            score=0.0,
+            weight=SENTIMENT_CONTRARIAN_WEIGHTS["social_sentiment_zscore"],
+            source="reddit/x_pending",
+            timestamp=as_of,
+            metadata={
+                "pending": True,
+                "reason": "requires Reddit/X API integration, post-MVP",
+            },
+        ),
+    ]
+
+    pillar_score = sum(s.score * s.weight for s in signals)
+    pillar_score = max(-2.0, min(2.0, pillar_score))
+
+    logger.info(
+        "sentiment_contrarian_scored",
+        ticker=ticker.upper(),
+        pillar_score=pillar_score,
+        google_trends_score=gt_score,
+        short_interest_score=si_score,
+        put_call_score=pc_score,
+    )
+
+    return PillarScore(
+        pillar="sentiment_contrarian",
+        score=pillar_score,
+        weight=SENTIMENT_CONTRARIAN_PILLAR_WEIGHT,
+        signals=signals,
+    )
+
+
+# =====================================================================
+# valuation pillar (SPEC §6) — weight 0.10 inside Layer 2
+# =====================================================================
+#
+# 3 signals (SPEC §6, MVP simplification):
+#
+# | Signal               | Weight | Source                          |
+# |----------------------|--------|---------------------------------|
+# | pe_vs_own_historical | 0.40   | yfinance forwardPE / trailingPE |
+# | fcf_yield_vs_10y     | 0.35   | yfinance FCF + FRED DGS10       |
+# | peg_ratio            | 0.25   | yfinance trailingPegRatio       |
+#
+# pe_vs_own_historical: MVP uses `forwardPE / trailingPE` as a proxy for
+# the market's growth expectation. Values <1 mean analysts expect EPS to
+# grow (forward earnings higher than trailing); >1 means downgrades baked
+# in. Migrate to a true 5y-historical P/E z-score when we can keep that
+# series ourselves.
+
+VALUATION_WEIGHTS: dict[str, float] = {
+    "pe_vs_own_historical": 0.40,
+    "fcf_yield_vs_10y": 0.35,
+    "peg_ratio": 0.25,
+}
+assert abs(sum(VALUATION_WEIGHTS.values()) - 1.0) < 1e-9, "valuation signal weights must sum to 1.0"
+
+
+def _pe_vs_own_historical_score(
+    info: ValuationInfo,
+) -> tuple[float, float | None, dict[str, object]]:
+    """`forwardPE / trailingPE` ratio as growth-expectation proxy."""
+    if info.trailing_pe is None or info.forward_pe is None or info.trailing_pe <= 0:
+        return (
+            0.0,
+            None,
+            {
+                "missing_data": True,
+                "reason": "pe_not_meaningful (negative or missing earnings)",
+                "trailing_pe": info.trailing_pe,
+                "forward_pe": info.forward_pe,
+            },
+        )
+    ratio = info.forward_pe / info.trailing_pe
+    if ratio < 0.85:
+        score = 1.0
+    elif ratio < 1.15:
+        score = 0.0
+    elif ratio < 1.50:
+        score = -1.0
+    else:
+        score = -2.0
+    return (
+        score,
+        ratio,
+        {
+            "forward_over_trailing_pe": ratio,
+            "trailing_pe": info.trailing_pe,
+            "forward_pe": info.forward_pe,
+        },
+    )
+
+
+def _fcf_yield_score(
+    info: ValuationInfo,
+    ten_year_yield_pct: float | None,
+) -> tuple[float, float | None, dict[str, object]]:
+    """FCF yield spread vs 10y treasury yield.
+
+    Both inputs are percents; spread is in percentage points.
+    """
+    if (
+        info.free_cash_flow is None
+        or info.market_cap is None
+        or info.market_cap <= 0
+        or ten_year_yield_pct is None
+    ):
+        return (
+            0.0,
+            None,
+            {
+                "missing_data": True,
+                "reason": "missing FCF, market_cap, or 10y yield",
+                "fcf": info.free_cash_flow,
+                "market_cap": info.market_cap,
+                "ten_year_yield_pct": ten_year_yield_pct,
+            },
+        )
+
+    fcf_yield_pct = (info.free_cash_flow / info.market_cap) * 100.0
+    spread = fcf_yield_pct - ten_year_yield_pct
+
+    if spread > 3.0:
+        score = 2.0
+    elif spread > 1.0:
+        score = 1.0
+    elif spread > -1.0:
+        score = 0.0
+    else:
+        score = -1.0
+
+    return (
+        score,
+        spread,
+        {
+            "fcf_yield_pct": fcf_yield_pct,
+            "ten_year_yield_pct": ten_year_yield_pct,
+            "spread_pp": spread,
+        },
+    )
+
+
+def _peg_ratio_score(
+    info: ValuationInfo,
+) -> tuple[float, float | None, dict[str, object]]:
+    """Score by PEG. None / negative PEG → score=0 + metadata."""
+    peg = info.peg_ratio
+    if peg is None or peg <= 0:
+        return (
+            0.0,
+            None,
+            {
+                "missing_data": True,
+                "reason": "peg unavailable (no growth, negative earnings, or yfinance missing)",
+                "peg_ratio": peg,
+            },
+        )
+    if peg < 1.0:
+        score = 1.0
+    elif peg < 2.0:
+        score = 0.0
+    elif peg < 3.0:
+        score = -1.0
+    else:
+        score = -2.0
+    return score, peg, {"peg_ratio": peg}
+
+
+def compute_valuation(
+    ticker: str,
+    *,
+    valuation_info: ValuationInfo,
+    ten_year_yield_pct: float | None,
+    as_of: datetime,
+) -> PillarScore:
+    """Compute the valuation `PillarScore` for one ticker (SPEC §6).
+
+    ETFs (SPY, XLE) return score=0, weight=0 (defensive — Layer 2 is
+    bypassed for ETFs upstream).
+    """
+    if ticker.upper() in {t.upper() for t in settings.etf_list}:
+        logger.info("valuation_etf_skip", ticker=ticker.upper())
+        return _etf_skip_pillar_generic("valuation", ticker, VALUATION_PILLAR_WEIGHT)
+
+    pe_score, pe_value, pe_meta = _pe_vs_own_historical_score(valuation_info)
+    fcf_score, fcf_value, fcf_meta = _fcf_yield_score(valuation_info, ten_year_yield_pct)
+    peg_score, peg_value, peg_meta = _peg_ratio_score(valuation_info)
+
+    signals = [
+        _build_signal(
+            name="pe_vs_own_historical",
+            value=float(pe_value) if pe_value is not None else 0.0,
+            score=pe_score,
+            weight=VALUATION_WEIGHTS["pe_vs_own_historical"],
+            source="yfinance:info",
+            timestamp=as_of,
+            metadata=pe_meta,
+        ),
+        _build_signal(
+            name="fcf_yield_vs_10y",
+            value=float(fcf_value) if fcf_value is not None else 0.0,
+            score=fcf_score,
+            weight=VALUATION_WEIGHTS["fcf_yield_vs_10y"],
+            source="yfinance:cashflow+fred:DGS10",
+            timestamp=as_of,
+            metadata=fcf_meta,
+        ),
+        _build_signal(
+            name="peg_ratio",
+            value=float(peg_value) if peg_value is not None else 0.0,
+            score=peg_score,
+            weight=VALUATION_WEIGHTS["peg_ratio"],
+            source="yfinance:info",
+            timestamp=as_of,
+            metadata=peg_meta,
+        ),
+    ]
+
+    pillar_score = sum(s.score * s.weight for s in signals)
+    pillar_score = max(-2.0, min(2.0, pillar_score))
+
+    logger.info(
+        "valuation_scored",
+        ticker=ticker.upper(),
+        pillar_score=pillar_score,
+        pe_score=pe_score,
+        fcf_score=fcf_score,
+        peg_score=peg_score,
+    )
+
+    return PillarScore(
+        pillar="valuation",
+        score=pillar_score,
+        weight=VALUATION_PILLAR_WEIGHT,
+        signals=signals,
     )
 
 
@@ -584,9 +1039,7 @@ LAYER2_ELIMINATED_SENTINEL: float = -3.0
 LAYER2_INSIDER_LOOKBACK_30D: int = 30
 
 
-def _bypass_etf(
-    ticker: str, as_of: datetime
-) -> LayerScore:
+def _bypass_etf(ticker: str, as_of: datetime) -> LayerScore:
     """ETFs (SPY, XLE) have no per-name fundamentals — Layer 2 doesn't apply."""
     return LayerScore(
         layer="selection",
@@ -596,17 +1049,13 @@ def _bypass_etf(
         computed_at=as_of,
         metadata={
             "etf_bypass": True,
-            "reason": (
-                "ETF - Layer 2 bypassed, decision guided by macro + technical"
-            ),
+            "reason": ("ETF - Layer 2 bypassed, decision guided by macro + technical"),
             "ticker": ticker.upper(),
         },
     )
 
 
-def _eliminated(
-    ticker: str, reasons: list[str], as_of: datetime
-) -> LayerScore:
+def _eliminated(ticker: str, reasons: list[str], as_of: datetime) -> LayerScore:
     """Filter-eliminated ticker → sentinel -3 score (SPEC §6)."""
     return LayerScore(
         layer="selection",
@@ -639,9 +1088,7 @@ def _sma_weekly(history: PriceHistory, n: int) -> float | None:
     return sum(closes[-n:]) / float(n)
 
 
-def _insider_net_value_30d(
-    transactions: list[InsiderTransaction], as_of: date
-) -> float:
+def _insider_net_value_30d(transactions: list[InsiderTransaction], as_of: date) -> float:
     """Net insider $-flow in the last 30d (buys positive, sells negative).
 
     `value_usd` is already signed by the OpenInsider parser, so the net
@@ -696,9 +1143,7 @@ async def _build_filter_input(
         ticker=ticker,
         volume_30d_avg=_avg_volume_30d(daily),
         insider_net_value_30d=(
-            _insider_net_value_30d(transactions, datetime.now(UTC).date())
-            if transactions
-            else 0.0
+            _insider_net_value_30d(transactions, datetime.now(UTC).date()) if transactions else 0.0
         ),
         eps_trend=eps_trend,
         price=daily.latest_close,
@@ -710,11 +1155,36 @@ async def _build_filter_input(
     return inputs, transactions, eps_trend
 
 
+async def _resolve_none() -> float | None:
+    """Awaitable yielding `None` — used when `fred` is not configured."""
+    return None
+
+
+async def _safe_fetch_trend(
+    ticker: str, google_trends: GoogleTrendsSource | None
+) -> TrendSeries | None:
+    """Best-effort google_trends fetch. Returns None on any failure.
+
+    pytrends is flaky; we never let it kill a scoring run. If the source
+    is unconfigured (None) or the retry budget is exhausted, log warning
+    and return None — the pillar treats that as `google_trends_unavailable`.
+    """
+    if google_trends is None:
+        return None
+    try:
+        return await google_trends.fetch_interest_over_time(ticker)
+    except SourceError as exc:
+        logger.warning("google_trends_fetch_failed", ticker=ticker, error=str(exc)[:200])
+        return None
+
+
 async def compute_layer2(
     ticker: str,
     *,
     yfin: YFinanceSource,
     openinsider: OpenInsiderSource,
+    fred: FredSource | None = None,
+    google_trends: GoogleTrendsSource | None = None,
     market_cap: float | None = None,
     as_of: datetime | None = None,
 ) -> LayerScore:
@@ -724,10 +1194,15 @@ async def compute_layer2(
       1. ETF bypass (SPY, XLE) — return immediately, no fetching.
       2. Build filter inputs and run `apply_filters`. If eliminated,
          return `score=-3.0` with `metadata.reasons` — no pillar work.
-      3. Fetch earnings_momentum inputs in parallel.
-      4. Score 5 pillars: 2 from real data, 3 stubs.
+      3. Fetch earnings + sentiment + valuation inputs in parallel.
+      4. Score 5 pillars: 4 from real data + 1 stub (analyst_filtered).
       5. Weighted average using SPEC §6 weights as-is (no renormalization;
          stubs mute the layer honestly).
+
+    `fred` and `google_trends` are optional for backward compatibility
+    with the existing aggregator test suite (mocks pass in only `yfin`
+    + `openinsider`). When either is `None` the corresponding signal
+    degrades gracefully to `missing_data` metadata.
     """
     normalized = ticker.upper()
     ts = as_of or datetime.now(UTC)
@@ -749,20 +1224,49 @@ async def compute_layer2(
     logger.info("layer2_filters_passed", ticker=normalized)
 
     # eps_trend was already fetched inside `_build_filter_input` (filter 3
-    # needs it). Only the remaining two earnings inputs go out now.
-    earnings_history_task = yfin.fetch_earnings_history(normalized)
-    quarterly_revenue_task = yfin.fetch_quarterly_revenue(normalized)
-    earnings_history, quarterly_revenue = await asyncio.gather(
-        earnings_history_task, quarterly_revenue_task
+    # needs it). The rest of the pillar inputs go out in parallel here.
+    # We use TaskGroup-style awaits per source to keep mypy's type
+    # narrowing happy — `asyncio.gather` collapses heterogenous return
+    # types into a single union which the downstream pillar signatures
+    # reject. Each `create_task` round-trips through the event loop the
+    # same way `gather` would, so concurrency is preserved.
+    earnings_history_task = asyncio.create_task(yfin.fetch_earnings_history(normalized))
+    quarterly_revenue_task = asyncio.create_task(yfin.fetch_quarterly_revenue(normalized))
+    short_interest_task = asyncio.create_task(yfin.fetch_short_interest(normalized))
+    valuation_info_task = asyncio.create_task(yfin.fetch_valuation_info(normalized))
+    put_call_ratio_task = asyncio.create_task(yfin.fetch_nearest_put_call_ratio(normalized))
+    trend_task = asyncio.create_task(_safe_fetch_trend(normalized, google_trends))
+    ten_year_task: asyncio.Task[float | None] = asyncio.create_task(
+        fred.fetch_dgs10_latest() if fred is not None else _resolve_none()
     )
+
+    earnings_history = await earnings_history_task
+    quarterly_revenue = await quarterly_revenue_task
+    short_interest = await short_interest_task
+    valuation_info = await valuation_info_task
+    put_call_ratio = await put_call_ratio_task
+    trend = await trend_task
+    ten_year_yield_pct = await ten_year_task
 
     smart_money = score_smart_money(normalized, transactions_90d, ts)
     earnings = score_earnings_momentum(
         normalized, eps_trend, earnings_history, quarterly_revenue, ts
     )
     analyst = compute_analyst_filtered(normalized)
-    sentiment = compute_sentiment_contrarian(normalized)
-    valuation = compute_valuation(normalized)
+    sentiment = compute_sentiment_contrarian(
+        normalized,
+        trend=trend,
+        short_interest=short_interest,
+        put_call_ratio=put_call_ratio,
+        insider_transactions=transactions_90d,
+        as_of=ts,
+    )
+    valuation = compute_valuation(
+        normalized,
+        valuation_info=valuation_info,
+        ten_year_yield_pct=ten_year_yield_pct,
+        as_of=ts,
+    )
 
     pillars = [smart_money, earnings, analyst, sentiment, valuation]
     weighted = sum(p.score * p.weight for p in pillars)

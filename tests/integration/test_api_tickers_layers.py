@@ -23,6 +23,8 @@ from src.sources.yfinance_src import (
     PriceHistory,
     PricePoint,
     QuarterlyRevenue,
+    ShortInterest,
+    ValuationInfo,
 )
 
 # ===== Fixtures =====
@@ -35,7 +37,11 @@ def _daily(close: float, volume: int, n: int = 60) -> PriceHistory:
         points=[
             PricePoint(
                 date=date(2026, 1, 1) + timedelta(days=i),
-                open=close, high=close, low=close, close=close, volume=volume,
+                open=close,
+                high=close,
+                low=close,
+                close=close,
+                volume=volume,
             )
             for i in range(n)
         ],
@@ -49,29 +55,27 @@ def _weekly(close: float, n: int = 260) -> PriceHistory:
         points=[
             PricePoint(
                 date=date(2021, 1, 1) + timedelta(weeks=i),
-                open=close, high=close, low=close, close=close, volume=10_000_000,
+                open=close,
+                high=close,
+                low=close,
+                close=close,
+                volume=10_000_000,
             )
             for i in range(n)
         ],
     )
 
 
-def _make_yfin_stub(
-    mocker: MockerFixture, *, daily: PriceHistory, weekly: PriceHistory
-):
+def _make_yfin_stub(mocker: MockerFixture, *, daily: PriceHistory, weekly: PriceHistory):
     stub = mocker.MagicMock()
     stub.fetch_history = mocker.AsyncMock(
-        side_effect=lambda ticker, period, interval, **kw: daily
-        if interval == "1d"
-        else weekly
+        side_effect=lambda ticker, period, interval, **kw: daily if interval == "1d" else weekly
     )
     stub.fetch_company_info = mocker.AsyncMock(
         return_value=CompanyInfo(ticker="X", market_cap=3_000_000_000_000)
     )
     stub.fetch_eps_trend = mocker.AsyncMock(
-        return_value=EpsTrend(
-            ticker="X", current_q_estimate=1.65, current_q_estimate_90d_ago=1.50
-        )
+        return_value=EpsTrend(ticker="X", current_q_estimate=1.65, current_q_estimate_90d_ago=1.50)
     )
     stub.fetch_earnings_history = mocker.AsyncMock(
         return_value=EarningsHistory(
@@ -79,7 +83,9 @@ def _make_yfin_stub(
             quarters=[
                 EarningsSurprise(
                     quarter_date=date(2026, 1, 25),
-                    eps_actual=1.65, eps_estimate=1.50, surprise_pct=10.0,
+                    eps_actual=1.65,
+                    eps_estimate=1.50,
+                    surprise_pct=10.0,
                 )
             ],
         )
@@ -96,15 +102,17 @@ def _make_yfin_stub(
             ],
         )
     )
+    # New Layer-2 pillar inputs (sentiment + valuation):
+    stub.fetch_short_interest = mocker.AsyncMock(return_value=ShortInterest(ticker="X"))
+    stub.fetch_valuation_info = mocker.AsyncMock(return_value=ValuationInfo(ticker="X"))
+    stub.fetch_nearest_put_call_ratio = mocker.AsyncMock(return_value=None)
     return stub
 
 
 @pytest_asyncio.fixture
 async def client_healthy(mocker: MockerFixture) -> AsyncIterator[AsyncClient]:
     """Healthy ticker: passes filters, full pillar suite."""
-    yfin = _make_yfin_stub(
-        mocker, daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0)
-    )
+    yfin = _make_yfin_stub(mocker, daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
     insider = mocker.MagicMock()
     insider.fetch_recent_transactions = mocker.AsyncMock(return_value=[])
 
@@ -138,8 +146,10 @@ async def test_layer2_healthy_ticker_returns_full_5_pillar_score(
         "sentiment_contrarian",
         "valuation",
     }
-    assert body["metadata"]["pillars_active"] == 2
-    assert body["metadata"]["pillars_stubbed"] == 3
+    # smart_money + earnings + sentiment + valuation are active; only
+    # analyst_filtered remains stubbed.
+    assert body["metadata"]["pillars_active"] == 4
+    assert body["metadata"]["pillars_stubbed"] == 1
 
 
 @pytest.mark.asyncio
@@ -147,9 +157,7 @@ async def test_layer2_spy_returns_etf_bypass_metadata(
     mocker: MockerFixture,
 ) -> None:
     """SPY → no fetching, etf_bypass metadata."""
-    yfin = _make_yfin_stub(
-        mocker, daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0)
-    )
+    yfin = _make_yfin_stub(mocker, daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
     insider = mocker.MagicMock()
     insider.fetch_recent_transactions = mocker.AsyncMock(return_value=[])
     app.dependency_overrides[dependencies.get_yfinance_source] = lambda: yfin
@@ -173,11 +181,15 @@ async def test_layer2_spy_returns_etf_bypass_metadata(
 async def test_layer2_eliminated_returns_minus_three_with_reasons(
     mocker: MockerFixture,
 ) -> None:
-    """Volume below the 5M floor → filter fires → -3 sentinel + reasons."""
+    """Dollar volume below the $5M floor → filter fires → -3 sentinel + reasons.
+
+    1M shares × $2 = $2M dollar volume → below the $5M floor under the
+    dollar-volume rule.
+    """
     yfin = _make_yfin_stub(
         mocker,
-        daily=_daily(100.0, 1_000_000),  # < 5M floor
-        weekly=_weekly(100.0),
+        daily=_daily(2.0, 1_000_000),
+        weekly=_weekly(2.0),
     )
     insider = mocker.MagicMock()
     insider.fetch_recent_transactions = mocker.AsyncMock(return_value=[])
@@ -238,9 +250,7 @@ async def test_layer3_healthy_ticker_returns_timing_pillar(
 @pytest.mark.asyncio
 async def test_layer3_etf_is_NOT_bypassed(mocker: MockerFixture) -> None:
     """Layer 3 (pure technicals) applies to SPY too."""
-    yfin = _make_yfin_stub(
-        mocker, daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0)
-    )
+    yfin = _make_yfin_stub(mocker, daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
     insider = mocker.MagicMock()
     insider.fetch_recent_transactions = mocker.AsyncMock(return_value=[])
     app.dependency_overrides[dependencies.get_yfinance_source] = lambda: yfin
