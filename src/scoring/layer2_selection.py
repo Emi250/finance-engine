@@ -68,6 +68,7 @@ from src.sources.yfinance_src import (
 )
 
 if TYPE_CHECKING:
+    from src.backtest.weights_config import WeightsConfig
     from src.sources.fred import FredSource
     from src.sources.google_trends import GoogleTrendsSource
     from src.sources.openinsider import OpenInsiderSource
@@ -1257,6 +1258,7 @@ async def compute_layer2(
     sec_edgar: SecEdgarSource | None = None,
     market_cap: float | None = None,
     as_of: datetime | None = None,
+    weights_override: WeightsConfig | None = None,
 ) -> LayerScore:
     """End-to-end Layer 2: filters → 5 pillars → weighted aggregate.
 

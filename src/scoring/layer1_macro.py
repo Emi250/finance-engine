@@ -38,10 +38,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 import structlog
 
 from src.scoring.base import LayerScore, PillarScore, Signal
+
+if TYPE_CHECKING:
+    from src.backtest.weights_config import WeightsConfig
 
 logger = structlog.get_logger(__name__)
 
@@ -260,6 +264,7 @@ def score_signal(
 def compute_layer1(
     raw_values: dict[str, float | None],
     computed_at: datetime,
+    weights_override: WeightsConfig | None = None,
 ) -> LayerScore:
     """Compute Layer 1 macro `LayerScore` from raw indicator values.
 
@@ -268,8 +273,12 @@ def compute_layer1(
     are treated as missing — their weights drop out and the remaining ones are
     re-normalized to sum to 1.0.
 
+    `weights_override` is accepted as a forwarding shim; the per-signal weight
+    override is wired in Task 2.3.
+
     Raises `ValueError` if no signals are present.
     """
+    del weights_override  # Task 2.3 will wire layer1_signal_weights here.
     present: list[Signal] = []
     missing: list[str] = []
 

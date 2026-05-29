@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import math
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import structlog
 
@@ -34,6 +34,9 @@ from src.scoring.base import LayerScore
 from src.scoring.layer1_macro import compute_layer1
 from src.sources.fred import FredSeries, FredSource
 from src.sources.yfinance_src import PriceHistory, YFinanceSource
+
+if TYPE_CHECKING:
+    from src.backtest.weights_config import WeightsConfig
 
 logger = structlog.get_logger(__name__)
 
@@ -117,10 +120,19 @@ async def fetch_layer1_raw_values(
 async def run_layer1(
     fred: FredSource,
     yfin: YFinanceSource,
+    weights_override: WeightsConfig | None = None,
 ) -> LayerScore:
-    """End-to-end Layer 1: fetch inputs → compute weighted macro score."""
+    """End-to-end Layer 1: fetch inputs → compute weighted macro score.
+
+    `weights_override`, when supplied with `layer1_signal_weights`, replaces
+    the production Layer 1 per-signal weights for this call only.
+    """
     raw_values = await fetch_layer1_raw_values(fred, yfin)
-    return compute_layer1(raw_values, computed_at=datetime.now(UTC))
+    return compute_layer1(
+        raw_values,
+        computed_at=datetime.now(UTC),
+        weights_override=weights_override,
+    )
 
 
 __all__ = ["fetch_layer1_raw_values", "run_layer1"]

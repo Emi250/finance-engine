@@ -39,6 +39,7 @@ from src.scoring.base import LayerScore, PillarScore, Signal
 from src.sources.yfinance_src import PriceHistory
 
 if TYPE_CHECKING:
+    from src.backtest.weights_config import WeightsConfig
     from src.sources.yfinance_src import YFinanceSource
 
 logger = structlog.get_logger(__name__)
@@ -398,6 +399,7 @@ async def compute_layer3(
     *,
     yfin: YFinanceSource,
     as_of: datetime | None = None,
+    weights_override: WeightsConfig | None = None,
 ) -> LayerScore:
     """End-to-end Layer 3: fetch OHLCV → score 5 signals → aggregate.
 

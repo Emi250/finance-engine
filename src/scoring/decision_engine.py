@@ -36,6 +36,7 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.backtest.weights_config import WeightsConfig
 from src.db.models import ActionType as DBActionType
 from src.db.models import Decision as DBDecision
 from src.db.models import DecisionSource
@@ -126,16 +127,24 @@ def map_score_to_action(total_score: float) -> tuple[ActionType, float]:
 # ===== Confidence (coverage-based MVP) =====
 
 
-def compute_confidence(layers: list[LayerScore]) -> float:
+def compute_confidence(
+    layers: list[LayerScore],
+    weights_override: WeightsConfig | None = None,
+) -> float:
     """Coverage of non-stub pillars, weighted by SPEC §8 layer weights.
 
     ETF-bypassed Layer 2 (no pillars) is treated as coverage=0; the layer's
     weight still counts against the total, so ETF decisions are honestly
     capped well below 1.0.
     """
+    weights = (
+        weights_override.layer_weights
+        if weights_override is not None and weights_override.layer_weights is not None
+        else LAYER_WEIGHTS
+    )
     total = 0.0
     for layer in layers:
-        weight = LAYER_WEIGHTS.get(layer.layer, 0.0)
+        weight = weights.get(layer.layer, 0.0)
         if not layer.pillars:
             # ETF bypass or elimination — no pillars to count.
             continue
@@ -230,9 +239,17 @@ def _extract_raw_signals(layers: list[LayerScore]) -> dict[str, Any]:
 # ===== Aggregation =====
 
 
-def _aggregate_total(layers: list[LayerScore]) -> float:
+def _aggregate_total(
+    layers: list[LayerScore],
+    weights_override: WeightsConfig | None = None,
+) -> float:
     """Weighted blended score (SPEC §8). Clamps to Pydantic [-2, 2] bound."""
-    total = sum(layer.score * LAYER_WEIGHTS[layer.layer] for layer in layers)
+    weights = (
+        weights_override.layer_weights
+        if weights_override is not None and weights_override.layer_weights is not None
+        else LAYER_WEIGHTS
+    )
+    total = sum(layer.score * weights[layer.layer] for layer in layers)
     return max(-2.0, min(2.0, total))
 
 
@@ -276,6 +293,7 @@ async def _run_layers(
     openinsider: OpenInsiderSource,
     google_trends: GoogleTrendsSource | None = None,
     sec_edgar: SecEdgarSource | None = None,
+    weights_override: WeightsConfig | None = None,
 ) -> tuple[LayerScore, LayerScore, LayerScore]:
     """Run all 3 layers concurrently.
 
@@ -286,8 +304,11 @@ async def _run_layers(
     used by the valuation pillar's FCF-yield-spread signal); `google_trends`
     feeds the sentiment_contrarian pillar; `sec_edgar` feeds the smart_money
     pillar's 13D/13G signal.
+
+    `weights_override`, when not None, forwards to each layer aggregator so
+    backtests can replay the same decisions with alternate weights.
     """
-    l1_task = run_layer1(fred, yfin)
+    l1_task = run_layer1(fred, yfin, weights_override=weights_override)
     l2_task = compute_layer2(
         ticker,
         yfin=yfin,
@@ -295,8 +316,9 @@ async def _run_layers(
         fred=fred,
         google_trends=google_trends,
         sec_edgar=sec_edgar,
+        weights_override=weights_override,
     )
-    l3_task = compute_layer3(ticker, yfin=yfin)
+    l3_task = compute_layer3(ticker, yfin=yfin, weights_override=weights_override)
     l1, l2, l3 = await asyncio.gather(l1_task, l2_task, l3_task)
     return l1, l2, l3
 
@@ -416,6 +438,7 @@ async def compute_decision(
     as_of: datetime | None = None,
     source: DecisionSource = DecisionSource.ON_DEMAND,
     timing_advisor: TimingAdvisorFn | None = None,
+    weights_override: WeightsConfig | None = None,
 ) -> tuple[Decision, dict[str, Any], DecisionDelta]:
     """End-to-end decision for one ticker.
 
@@ -450,6 +473,7 @@ async def compute_decision(
         openinsider=openinsider,
         google_trends=google_trends,
         sec_edgar=sec_edgar,
+        weights_override=weights_override,
     )
     layers = [layer1, layer2, layer3]
     raw_signals = _extract_raw_signals(layers)
@@ -485,9 +509,9 @@ async def compute_decision(
         )
 
     # ---- Aggregate ----
-    total_score = _aggregate_total(layers)
+    total_score = _aggregate_total(layers, weights_override)
     action, position_size_pct = map_score_to_action(total_score)
-    confidence = compute_confidence(layers)
+    confidence = compute_confidence(layers, weights_override)
 
     decision_metadata: dict[str, Any] = {}
     if is_etf:
