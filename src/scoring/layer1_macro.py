@@ -273,12 +273,17 @@ def compute_layer1(
     are treated as missing — their weights drop out and the remaining ones are
     re-normalized to sum to 1.0.
 
-    `weights_override` is accepted as a forwarding shim; the per-signal weight
-    override is wired in Task 2.3.
+    `weights_override.layer1_signal_weights`, when supplied, replaces the
+    production per-signal weights for the missing-signal renormalization.
 
     Raises `ValueError` if no signals are present.
     """
-    del weights_override  # Task 2.3 will wire layer1_signal_weights here.
+    sig_weights: dict[str, float] = (
+        weights_override.layer1_signal_weights
+        if weights_override is not None and weights_override.layer1_signal_weights is not None
+        else {name: cfg.weight for name, cfg in LAYER1_SIGNALS.items()}
+    )
+
     present: list[Signal] = []
     missing: list[str] = []
 
@@ -287,7 +292,12 @@ def compute_layer1(
         if raw is None:
             missing.append(sig_name)
             continue
-        present.append(score_signal(sig_name, raw, computed_at))
+        sig = score_signal(sig_name, raw, computed_at)
+        # Override per-signal weight on the Signal object so downstream
+        # consumers (and the renormalization below) see the overridden value.
+        if sig_name in sig_weights and sig.weight != sig_weights[sig_name]:
+            sig = sig.model_copy(update={"weight": sig_weights[sig_name]})
+        present.append(sig)
 
     if not present:
         raise ValueError("Layer 1 needs at least one present signal")

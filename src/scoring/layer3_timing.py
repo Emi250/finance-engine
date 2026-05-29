@@ -394,6 +394,22 @@ def aggregate_layer3(signals: list[Signal], as_of: datetime) -> LayerScore:
     )
 
 
+def _apply_layer3_weight_override(
+    signals: list[Signal], override: WeightsConfig | None
+) -> list[Signal]:
+    """If `override.layer3_signal_weights` is set, replace each signal's weight."""
+    if override is None or override.layer3_signal_weights is None:
+        return signals
+    weights = override.layer3_signal_weights
+    out: list[Signal] = []
+    for sig in signals:
+        if sig.name in weights and sig.weight != weights[sig.name]:
+            out.append(sig.model_copy(update={"weight": weights[sig.name]}))
+        else:
+            out.append(sig)
+    return out
+
+
 async def compute_layer3(
     ticker: str,
     *,
@@ -405,6 +421,9 @@ async def compute_layer3(
 
     Unlike Layer 2, ETFs are *not* bypassed — pure technical signals apply
     to every ticker (SPY/XLE included).
+
+    `weights_override.layer3_signal_weights`, when supplied, replaces the
+    production per-signal weights before aggregation.
     """
     normalized = ticker.upper()
     ts = as_of or datetime.now(UTC)
@@ -420,6 +439,7 @@ async def compute_layer3(
         compute_rsi_weekly(weekly, ts),
         compute_realized_vol_regime(daily, ts),
     ]
+    signals = _apply_layer3_weight_override(signals, weights_override)
 
     score = aggregate_layer3(signals, ts)
     logger.info(

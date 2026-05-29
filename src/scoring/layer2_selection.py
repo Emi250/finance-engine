@@ -1248,6 +1248,62 @@ async def _safe_fetch_13d_13g(
         return None
 
 
+def _apply_layer2_weight_override(
+    pillars: list[PillarScore],
+    override: WeightsConfig | None,
+) -> list[PillarScore]:
+    """Rebuild pillar scores + weights from `weights_override` (Layer 2).
+
+    Two independent dials:
+      - `layer2_signal_weights[pillar_name]` rebuilds each pillar's score by
+        replacing its constituent signals' weights and re-summing.
+      - `layer2_pillar_weights` overrides the per-pillar weight used in the
+        layer-level weighted sum.
+
+    Both default to the production constants when None.
+    """
+    if override is None:
+        return pillars
+    sig_override = override.layer2_signal_weights or {}
+    pillar_weight_override = override.layer2_pillar_weights or {}
+
+    out: list[PillarScore] = []
+    for pillar in pillars:
+        new_signals = pillar.signals
+        new_score = pillar.score
+        if pillar.pillar in sig_override:
+            new_weights = sig_override[pillar.pillar]
+            new_signals = [
+                (
+                    s.model_copy(update={"weight": new_weights[s.name]})
+                    if s.name in new_weights and s.weight != new_weights[s.name]
+                    else s
+                )
+                for s in pillar.signals
+            ]
+            recomputed = sum(s.score * s.weight for s in new_signals)
+            new_score = max(-2.0, min(2.0, recomputed))
+
+        new_weight = pillar_weight_override.get(pillar.pillar, pillar.weight)
+        if (
+            new_signals is pillar.signals
+            and new_score == pillar.score
+            and new_weight == pillar.weight
+        ):
+            out.append(pillar)
+        else:
+            out.append(
+                pillar.model_copy(
+                    update={
+                        "signals": new_signals,
+                        "score": new_score,
+                        "weight": new_weight,
+                    }
+                )
+            )
+    return out
+
+
 async def compute_layer2(
     ticker: str,
     *,
@@ -1343,6 +1399,7 @@ async def compute_layer2(
     )
 
     pillars = [smart_money, earnings, analyst, sentiment, valuation]
+    pillars = _apply_layer2_weight_override(pillars, weights_override)
     weighted = sum(p.score * p.weight for p in pillars)
     # Clamp tiny float drift to the LayerScore bound.
     weighted = max(-2.0, min(2.0, weighted))
