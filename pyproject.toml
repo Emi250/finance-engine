@@ -65,6 +65,8 @@ dev = [
     "respx>=0.22",
     "freezegun>=1.5",
     "types-python-dateutil",
+    "types-requests",
+    "aiosqlite>=0.20",
 ]
 
 [build-system]

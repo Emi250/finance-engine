@@ -17,6 +17,7 @@ from typing import Annotated
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from pydantic import BaseModel
+from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.ai.decision_advisor import synthesize_full_decision
@@ -27,8 +28,10 @@ from src.api.dependencies import (
     get_yfinance_source,
 )
 from src.config import settings
+from src.db.models import Decision as DBDecision
 from src.db.session import get_session
-from src.scoring.base import Decision, LayerScore, PillarScore, RiskOverride
+from src.decisions.schemas import DecisionDelta, DecisionSnapshotOut
+from src.scoring.base import ActionType, Decision, LayerScore, PillarScore, RiskOverride
 from src.scoring.decision_engine import compute_decision
 from src.scoring.layer2_selection import (
     INSIDER_LOOKBACK_DAYS,
@@ -372,6 +375,7 @@ class DecisionResponse(BaseModel):
     metadata: dict[str, object]
     reasoning_md: str | None = None
     raw_signals: dict[str, object]
+    delta: DecisionDelta
 
     @classmethod
     def from_decision(
@@ -379,6 +383,7 @@ class DecisionResponse(BaseModel):
         decision: Decision,
         raw_signals: dict[str, object],
         include_reasoning: bool,
+        delta: DecisionDelta,
     ) -> DecisionResponse:
         # Surface `decision.metadata` directly (carries eliminated_by_filters,
         # etf_bypass, etc) and add per-layer metadata alongside for callers
@@ -400,6 +405,7 @@ class DecisionResponse(BaseModel):
             metadata=meta,
             reasoning_md=decision.reasoning_md if include_reasoning else None,
             raw_signals=raw_signals,
+            delta=delta,
         )
 
 
@@ -418,7 +424,16 @@ async def get_ticker_decision(
     synthesis: Annotated[
         bool, Query(description="Append Gemini-generated reasoning_md (slower).")
     ] = False,
-    persist: Annotated[bool, Query(description="Persist the decision snapshot to the DB.")] = True,
+    persist: Annotated[
+        bool,
+        Query(
+            description=(
+                "Persist the decision snapshot to the DB as ON_DEMAND. "
+                "Default False so opening the dashboard does not pollute the "
+                "table — only the scheduled job writes by default."
+            ),
+        ),
+    ] = False,
 ) -> DecisionResponse:
     """End-to-end decision for `ticker` (SPEC §8).
 
@@ -434,13 +449,13 @@ async def get_ticker_decision(
     normalized = _validate_ticker(ticker)
 
     try:
-        decision, raw_signals = await compute_decision(
+        decision, raw_signals, delta = await compute_decision(
             normalized,
             fred=fred,
             yfin=yfin,
             openinsider=openinsider,
             google_trends=google_trends,
-            db=db if persist else None,
+            db=db,
             persist=persist,
         )
     except SourceError as exc:
@@ -466,7 +481,87 @@ async def get_ticker_decision(
             decision.reasoning_md = ""
             decision.metadata["synthesis_error"] = f"{type(exc).__name__}: {str(exc)[:500]}"
 
-    return DecisionResponse.from_decision(decision, raw_signals, include_reasoning=synthesis)
+    return DecisionResponse.from_decision(
+        decision, raw_signals, include_reasoning=synthesis, delta=delta
+    )
+
+
+def _snapshot_from_row(row: DBDecision) -> DecisionSnapshotOut:
+    """Project one DBDecision row into the public snapshot read model."""
+    return DecisionSnapshotOut(
+        id=row.id,
+        ticker=row.ticker,
+        created_at=row.created_at,
+        total_score=float(row.total_score),
+        layer1_score=float(row.layer1_score) if row.layer1_score is not None else None,
+        layer2_score=float(row.layer2_score) if row.layer2_score is not None else None,
+        layer3_score=float(row.layer3_score) if row.layer3_score is not None else None,
+        pillar_scores={k: float(v) for k, v in (row.pillar_scores or {}).items()},
+        action=ActionType(row.action.value),
+        pre_overlay_action=(
+            ActionType(row.pre_overlay_action.value) if row.pre_overlay_action is not None else None
+        ),
+        position_size_pct=float(row.position_size),
+        confidence=float(row.confidence) if row.confidence is not None else None,
+        pillars_active=row.pillars_active,
+        entry_price=float(row.entry_price) if row.entry_price is not None else None,
+        risk_overrides=row.risk_overrides or [],
+        raw_signals=row.raw_signals or {},
+        portfolio_snapshot=row.portfolio_snapshot or {},
+        reasoning_md=row.reasoning_md,
+        app_version=row.app_version,
+    )
+
+
+@router.get(
+    "/{ticker}/decision/latest",
+    response_model=DecisionSnapshotOut,
+    summary="Latest persisted decision snapshot for a ticker",
+)
+async def get_ticker_decision_latest(
+    ticker: Annotated[str, Path(min_length=1, max_length=10)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+) -> DecisionSnapshotOut:
+    """Return the most recent decision snapshot in the DB. 404 if none."""
+    normalized = _validate_ticker(ticker)
+    stmt = (
+        select(DBDecision)
+        .where(DBDecision.ticker == normalized)
+        .order_by(desc(DBDecision.created_at))
+        .limit(1)
+    )
+    row = (await db.execute(stmt)).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"no decision history for {normalized!r}",
+        )
+    return _snapshot_from_row(row)
+
+
+@router.get(
+    "/{ticker}/decision/history",
+    response_model=list[DecisionSnapshotOut],
+    summary="Recent decision snapshots for a ticker (most recent first)",
+)
+async def get_ticker_decision_history(
+    ticker: Annotated[str, Path(min_length=1, max_length=10)],
+    db: Annotated[AsyncSession, Depends(get_session)],
+    limit: Annotated[
+        int,
+        Query(ge=1, le=200, description="Max rows to return. Capped at 200."),
+    ] = 50,
+) -> list[DecisionSnapshotOut]:
+    """Return up to `limit` snapshots ordered most-recent first."""
+    normalized = _validate_ticker(ticker)
+    stmt = (
+        select(DBDecision)
+        .where(DBDecision.ticker == normalized)
+        .order_by(desc(DBDecision.created_at))
+        .limit(limit)
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    return [_snapshot_from_row(row) for row in rows]
 
 
 __all__ = ["router"]

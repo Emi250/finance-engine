@@ -41,6 +41,15 @@ class Settings(BaseSettings):
     # === Alerts ===
     telegram_bot_token: SecretStr = SecretStr("")
     telegram_chat_id: str = ""
+    alerts_dedup_window_hours: int = 24
+
+    # === Watchlist scheduler ===
+    # Pre-market US weekdays by default — configurable so backtest /
+    # off-hours runs can re-time without code edits.
+    watchlist_cron_day_of_week: str = "mon-fri"
+    watchlist_cron_hour: int = 7
+    watchlist_cron_minute: int = 0
+    watchlist_cron_timezone: str = "America/New_York"
 
     # === App ===
     app_env: str = "dev"

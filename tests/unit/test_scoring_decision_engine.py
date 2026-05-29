@@ -280,7 +280,7 @@ async def test_compute_decision_msft_normal_ticker_returns_real_action() -> None
     yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
     openinsider = _make_openinsider_stub()
 
-    decision, raw_signals = await compute_decision(
+    decision, raw_signals, _delta = await compute_decision(
         "MSFT",
         fred=fred,
         yfin=yfin,
@@ -318,7 +318,7 @@ async def test_compute_decision_spy_etf_drives_decision_from_macro_and_timing() 
     yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
     openinsider = _make_openinsider_stub()
 
-    decision, raw_signals = await compute_decision(
+    decision, raw_signals, _delta = await compute_decision(
         "SPY",
         fred=fred,
         yfin=yfin,
@@ -371,7 +371,7 @@ async def test_compute_decision_eliminated_ticker_short_circuits_to_sell() -> No
     )
     openinsider = _make_openinsider_stub()
 
-    decision, raw_signals = await compute_decision(
+    decision, raw_signals, _delta = await compute_decision(
         "MSFT",
         fred=fred,
         yfin=yfin,
@@ -401,7 +401,7 @@ async def test_compute_decision_eliminated_without_position_degrades_to_hold() -
     )
     openinsider = _make_openinsider_stub()
 
-    decision, _ = await compute_decision(
+    decision, _, _delta = await compute_decision(
         "MSFT",
         fred=fred,
         yfin=yfin,
@@ -422,7 +422,7 @@ async def test_compute_decision_etf_sets_etf_bypass_metadata_flag() -> None:
     yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
     openinsider = _make_openinsider_stub()
 
-    decision, _ = await compute_decision(
+    decision, _, _delta = await compute_decision(
         "SPY",
         fred=fred,
         yfin=yfin,
@@ -448,16 +448,26 @@ async def test_compute_decision_persists_when_db_provided() -> None:
     # Stub the persist function to avoid a real DB roundtrip.
     saved: dict[str, object] = {}
 
-    async def _fake_persist(decision, db):  # type: ignore[no-untyped-def]
+    async def _fake_persist(decision, db, extras=None, source=None):  # type: ignore[no-untyped-def]
         saved["ticker"] = decision.ticker
         saved["action"] = decision.action.value
+        saved["has_extras"] = extras is not None
+        saved["source"] = source
         return 42
+
+    async def _fake_resolve_delta(db, ticker, decision, layers, ts, *, persist):  # type: ignore[no-untyped-def]
+        # Bypass the DB delta query — only the persist path matters here.
+        from src.decisions.delta import _build_no_previous_delta
+
+        return _build_no_previous_delta(ticker, decision.total_score, decision.action)
 
     fake_db = MagicMock()
     real_persist = engine_mod.persist_decision
+    real_resolve = engine_mod._resolve_delta
     engine_mod.persist_decision = _fake_persist  # type: ignore[assignment]
+    engine_mod._resolve_delta = _fake_resolve_delta  # type: ignore[assignment]
     try:
-        decision, _ = await compute_decision(
+        decision, _, _delta = await compute_decision(
             "MSFT",
             fred=fred,
             yfin=yfin,
@@ -467,8 +477,13 @@ async def test_compute_decision_persists_when_db_provided() -> None:
         )
     finally:
         engine_mod.persist_decision = real_persist  # type: ignore[assignment]
+        engine_mod._resolve_delta = real_resolve  # type: ignore[assignment]
 
-    assert saved == {"ticker": "MSFT", "action": decision.action.value}
+    assert saved["ticker"] == "MSFT"
+    assert saved["action"] == decision.action.value
+    assert saved["has_extras"] is True
+    # Default source for compute_decision is ON_DEMAND.
+    assert saved["source"] is not None
 
 
 # ===== Risk overlay integration (SPEC §11) =====
@@ -499,7 +514,7 @@ async def test_compute_decision_stop_loss_overrides_action() -> None:
     yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
     openinsider = _make_openinsider_stub()
 
-    decision, _ = await compute_decision(
+    decision, _, _delta = await compute_decision(
         "MSFT",
         fred=fred,
         yfin=yfin,
@@ -539,7 +554,7 @@ async def test_compute_decision_max_position_caps_buy() -> None:
     yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
     openinsider = _make_openinsider_stub()
 
-    decision, _ = await compute_decision(
+    decision, _, _delta = await compute_decision(
         "MSFT",
         fred=fred,
         yfin=yfin,
@@ -585,7 +600,7 @@ async def test_compute_decision_sector_saturated_blocks_buy() -> None:
     yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
     openinsider = _make_openinsider_stub()
 
-    decision, _ = await compute_decision(
+    decision, _, _delta = await compute_decision(
         "MSFT",
         fred=fred,
         yfin=yfin,
@@ -611,7 +626,7 @@ async def test_compute_decision_no_overrides_with_empty_portfolio() -> None:
     yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
     openinsider = _make_openinsider_stub()
 
-    decision, _ = await compute_decision(
+    decision, _, _delta = await compute_decision(
         "MSFT",
         fred=fred,
         yfin=yfin,

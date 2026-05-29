@@ -28,6 +28,7 @@ Raw signals dict:
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -36,6 +37,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models import ActionType as DBActionType
 from src.db.models import Decision as DBDecision
+from src.db.models import DecisionSource
+from src.decisions.delta import compute_decision_delta
+from src.decisions.schemas import DecisionDelta
+from src.decisions.version import get_app_version
 from src.models.portfolio import Portfolio
 from src.portfolio.store import load_portfolio
 from src.scoring.base import ActionType, Decision, LayerScore
@@ -50,6 +55,29 @@ from src.sources.fred import FredSource
 from src.sources.google_trends import GoogleTrendsSource
 from src.sources.openinsider import OpenInsiderSource
 from src.sources.yfinance_src import YFinanceSource
+
+
+@dataclass(frozen=True)
+class SnapshotExtras:
+    """Decision-time facts that aren't on the Pydantic `Decision` model but
+    are required to materialize a full SPEC §14 snapshot row.
+
+    `pre_overlay_action` is captured BEFORE `_apply_overlay` mutates the
+    decision; the others are derived from the deterministic layer outputs
+    and the portfolio loaded inside the overlay step.
+    """
+
+    pre_overlay_action: ActionType
+    pillar_scores: dict[str, float]
+    layer1_score: float
+    layer2_score: float
+    layer3_score: float
+    pillars_active: int
+    entry_price: float | None
+    raw_signals: dict[str, Any]
+    portfolio_snapshot: dict[str, Any]
+    app_version: str | None
+
 
 logger = structlog.get_logger(__name__)
 
@@ -261,18 +289,23 @@ async def _run_layers(
 # ===== Persistence =====
 
 
-async def persist_decision(decision: Decision, db: AsyncSession) -> int:
-    """Upsert one decision row by (ticker, date) and return its id.
+async def persist_decision(
+    decision: Decision,
+    db: AsyncSession,
+    extras: SnapshotExtras | None = None,
+    source: DecisionSource = DecisionSource.ON_DEMAND,
+) -> int:
+    """Insert one immutable decision snapshot row and return its id.
 
-    The `decisions` table has a unique constraint on (ticker, date); we
-    update the row in place if it exists so re-running the engine on the
-    same day overwrites the snapshot rather than failing.
+    Each call inserts a new row — the (ticker, date) uniqueness was dropped
+    to allow multiple snapshots per day, which is what delta detection
+    needs. `extras` carries SPEC §14 fields that aren't on the Pydantic
+    `Decision` model (pre_overlay_action, pillar_scores, entry_price,
+    raw_signals, portfolio_snapshot, app_version).
+
+    `extras=None` is supported for backward compatibility with tests that
+    stub this function — the row goes in with NULLs in the new columns.
     """
-    from sqlalchemy import select
-
-    # JSONB column is typed `dict[str, Any]` on the model — wrap the list in a
-    # `{"layers": [...], "metadata": {...}}` envelope so the runtime payload
-    # and the type agree, and the decision-level metadata survives a roundtrip.
     layers_payload: dict[str, Any] = {
         "layers": [layer.model_dump(mode="json") for layer in decision.layers],
         "metadata": decision.metadata,
@@ -284,44 +317,72 @@ async def persist_decision(decision: Decision, db: AsyncSession) -> int:
         ov.model_dump(mode="json") for ov in decision.risk_overrides
     ]
 
-    decision_date = decision.timestamp.date()
-    existing = await db.execute(
-        select(DBDecision).where(
-            DBDecision.ticker == decision.ticker,
-            DBDecision.date == decision_date,
-        )
+    row = DBDecision(
+        ticker=decision.ticker,
+        date=decision.timestamp.date(),
+        total_score=decision.total_score,
+        action=DBActionType(decision.action.value),
+        position_size=decision.position_size_pct,
+        reasoning_md=decision.reasoning_md or None,
+        layers_json=layers_payload,
+        timing_plan_json=timing_plan_json,
+        confidence=decision.confidence,
+        risk_overrides=risk_overrides_json,
+        claude_overrides=decision.claude_overrides,
+        source=source,
     )
-    row = existing.scalar_one_or_none()
-    if row is None:
-        row = DBDecision(
-            ticker=decision.ticker,
-            date=decision_date,
-            total_score=decision.total_score,
-            action=DBActionType(decision.action.value),
-            position_size=decision.position_size_pct,
-            reasoning_md=decision.reasoning_md or None,
-            layers_json=layers_payload,
-            timing_plan_json=timing_plan_json,
-            confidence=decision.confidence,
-            risk_overrides=risk_overrides_json,
-            claude_overrides=decision.claude_overrides,
-        )
-        db.add(row)
-    else:
-        row.total_score = decision.total_score
-        row.action = DBActionType(decision.action.value)
-        row.position_size = decision.position_size_pct
-        row.reasoning_md = decision.reasoning_md or None
-        row.layers_json = layers_payload
-        row.timing_plan_json = timing_plan_json
-        row.confidence = decision.confidence
-        row.risk_overrides = risk_overrides_json
-        row.claude_overrides = decision.claude_overrides
+    if extras is not None:
+        row.pre_overlay_action = DBActionType(extras.pre_overlay_action.value)
+        row.pillar_scores = extras.pillar_scores
+        row.layer1_score = extras.layer1_score
+        row.layer2_score = extras.layer2_score
+        row.layer3_score = extras.layer3_score
+        row.pillars_active = extras.pillars_active
+        row.entry_price = extras.entry_price
+        row.raw_signals = extras.raw_signals
+        row.portfolio_snapshot = extras.portfolio_snapshot
+        row.app_version = extras.app_version
 
+    db.add(row)
     await db.flush()
     assert row.id is not None
     await db.commit()
     return row.id
+
+
+# ===== Snapshot helpers =====
+
+
+def _flatten_pillar_scores(layers: list[LayerScore]) -> dict[str, float]:
+    """Flatten layer.pillars[*].score into a single ticker-level map.
+
+    Two pillars with the same name across different layers (which doesn't
+    happen today — names are globally unique — but could in theory) would
+    collide; we'd silently keep the last one. The current layer roster
+    makes this safe.
+    """
+    out: dict[str, float] = {}
+    for layer in layers:
+        for pillar in layer.pillars:
+            out[pillar.pillar] = float(pillar.score)
+    return out
+
+
+def _per_layer_scores(layers: list[LayerScore]) -> tuple[float, float, float]:
+    """Return (macro, selection, timing) scores. Missing layers default to 0.0."""
+    by_name = {layer.layer: float(layer.score) for layer in layers}
+    return (
+        by_name.get("macro", 0.0),
+        by_name.get("selection", 0.0),
+        by_name.get("timing", 0.0),
+    )
+
+
+def _count_active_pillars(layers: list[LayerScore]) -> int:
+    """Pillars whose metadata.status is not 'stub'."""
+    return sum(
+        1 for layer in layers for pillar in layer.pillars if pillar.metadata.get("status") != "stub"
+    )
 
 
 # ===== Entry point =====
@@ -337,15 +398,21 @@ async def compute_decision(
     db: AsyncSession | None = None,
     persist: bool = True,
     as_of: datetime | None = None,
-) -> tuple[Decision, dict[str, Any]]:
+    source: DecisionSource = DecisionSource.ON_DEMAND,
+) -> tuple[Decision, dict[str, Any], DecisionDelta]:
     """End-to-end decision for one ticker.
 
-    Returns `(decision, raw_signals)`. `raw_signals` is the unscaled inputs
-    dict the synthesis prompt expects — callers that want the LLM narrative
-    feed it back to `synthesize_full_decision`.
+    Returns `(decision, raw_signals, delta)`.
+    - `raw_signals` is the unscaled inputs dict the synthesis prompt expects.
+    - `delta` is the change vs. the latest previous snapshot for the same
+      ticker. When `db is None` or the ticker has no history, `delta`
+      still returns a valid `DecisionDelta` with `has_previous=False`.
 
-    `db` is required when `persist=True`. If you only need an in-memory
-    decision (tests, dry-runs), pass `persist=False` and `db=None`.
+    Ordering note: the delta is computed BEFORE persistence, so the new
+    snapshot is never compared against itself.
+
+    `db` is required when `persist=True`. Pass `persist=False` + `db=None`
+    for in-memory dry runs.
     """
     normalized = ticker.upper()
     ts = as_of or datetime.now(UTC)
@@ -369,10 +436,18 @@ async def compute_decision(
             "decision_eliminated_by_filters",
             reasons=layer2.metadata.get("reasons"),
         )
-        decision = await _apply_overlay(decision, normalized, raw_signals, yfin=yfin)
+        pre_overlay_action = decision.action
+        decision, portfolio = await _apply_overlay(decision, normalized, raw_signals, yfin=yfin)
+        delta = await _resolve_delta(db, normalized, decision, layers, ts, persist=persist)
         if persist and db is not None:
-            await persist_decision(decision, db)
-        return decision, raw_signals
+            extras = _build_extras(
+                pre_overlay_action=pre_overlay_action,
+                layers=layers,
+                raw_signals=raw_signals,
+                portfolio=portfolio,
+            )
+            await persist_decision(decision, db, extras=extras, source=source)
+        return decision, raw_signals, delta
 
     # ---- ETF: proceed normally, decision is driven by L1 + L3 ----
     is_etf = bool(layer2.metadata.get("etf_bypass"))
@@ -406,8 +481,13 @@ async def compute_decision(
         metadata=decision_metadata,
     )
 
+    # Captured before the overlay can mutate `decision.action` — required for
+    # the audit chain (SPEC §14) so we know what the deterministic stack
+    # produced independently of the risk rules.
+    pre_overlay_action = decision.action
+
     # ---- Risk overlay (SPEC §11) ----
-    decision = await _apply_overlay(decision, normalized, raw_signals, yfin=yfin)
+    decision, portfolio = await _apply_overlay(decision, normalized, raw_signals, yfin=yfin)
 
     log.info(
         "decision_computed",
@@ -419,10 +499,82 @@ async def compute_decision(
         etf_bypass=is_etf,
     )
 
-    if persist and db is not None:
-        await persist_decision(decision, db)
+    delta = await _resolve_delta(db, normalized, decision, layers, ts, persist=persist)
 
-    return decision, raw_signals
+    if persist and db is not None:
+        extras = _build_extras(
+            pre_overlay_action=pre_overlay_action,
+            layers=layers,
+            raw_signals=raw_signals,
+            portfolio=portfolio,
+        )
+        await persist_decision(decision, db, extras=extras, source=source)
+
+    return decision, raw_signals, delta
+
+
+async def _resolve_delta(
+    db: AsyncSession | None,
+    ticker: str,
+    decision: Decision,
+    layers: list[LayerScore],
+    ts: datetime,
+    *,
+    persist: bool,
+) -> DecisionDelta:
+    """Compute the delta vs. the latest persisted SCHEDULED snapshot.
+
+    The `persist` flag is unused here on purpose: delta is read-only, so
+    we want it to work whenever a DB session is available, regardless of
+    whether the new row will be written. When `db is None` we fall back
+    to a no-previous delta.
+
+    Importantly invoked BEFORE `persist_decision` so the new row is never
+    compared against itself.
+    """
+    del persist  # signature kept for callers, but delta is read-only.
+    pillar_scores = _flatten_pillar_scores(layers)
+    if db is None:
+        from src.decisions.delta import _build_no_previous_delta
+
+        return _build_no_previous_delta(ticker, decision.total_score, decision.action)
+    return await compute_decision_delta(
+        db,
+        ticker,
+        new_total_score=decision.total_score,
+        new_action=decision.action,
+        new_pillar_scores=pillar_scores,
+        now=ts,
+    )
+
+
+def _build_extras(
+    *,
+    pre_overlay_action: ActionType,
+    layers: list[LayerScore],
+    raw_signals: dict[str, Any],
+    portfolio: Portfolio,
+) -> SnapshotExtras:
+    """Build the per-snapshot extras payload from the decision-time facts."""
+    layer1_score, layer2_score, layer3_score = _per_layer_scores(layers)
+    entry_price_raw = raw_signals.get("current_price")
+    entry_price = (
+        float(entry_price_raw)
+        if isinstance(entry_price_raw, (int, float)) and entry_price_raw > 0
+        else None
+    )
+    return SnapshotExtras(
+        pre_overlay_action=pre_overlay_action,
+        pillar_scores=_flatten_pillar_scores(layers),
+        layer1_score=layer1_score,
+        layer2_score=layer2_score,
+        layer3_score=layer3_score,
+        pillars_active=_count_active_pillars(layers),
+        entry_price=entry_price,
+        raw_signals=raw_signals,
+        portfolio_snapshot=portfolio.model_dump(mode="json"),
+        app_version=get_app_version(),
+    )
 
 
 async def _apply_overlay(
@@ -431,13 +583,18 @@ async def _apply_overlay(
     raw_signals: dict[str, Any],
     *,
     yfin: YFinanceSource,
-) -> Decision:
+) -> tuple[Decision, Portfolio]:
     """Load portfolio, gather prices + sector, run the risk overlay.
+
+    Returns the (mutated) decision AND the portfolio that was loaded — the
+    portfolio is captured into the snapshot so historical decisions can be
+    re-explained against the holdings at decision time.
 
     Failures degrade gracefully: portfolio loads to defaults if the JSON
     is missing; sector lookup returns None and the overlay skips
     `max_sector_pct` (with a warning); price-fetch errors fall back to
-    cost_basis inside the Portfolio model."""
+    cost_basis inside the Portfolio model.
+    """
     portfolio: Portfolio = await load_portfolio()
     current_price = float(raw_signals.get("current_price") or 0.0)
     sector = await yfin.fetch_sector(ticker)
@@ -466,11 +623,12 @@ async def _apply_overlay(
         prices=prices,
     )
     decision.risk_overrides = overrides
-    return decision
+    return decision, portfolio
 
 
 __all__ = [
     "LAYER_WEIGHTS",
+    "SnapshotExtras",
     "compute_confidence",
     "compute_decision",
     "map_score_to_action",

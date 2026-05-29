@@ -15,6 +15,7 @@ from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     Boolean,
     Date,
@@ -26,11 +27,22 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    func,
     text,
 )
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+# JSONB stays JSONB on Postgres (prod), but falls back to JSON on SQLite so the
+# test fixture can run `Base.metadata.create_all` on an in-memory DB without
+# needing a Postgres instance. The variant is transparent on Postgres.
+_JSONB = JSONB().with_variant(JSON(), "sqlite")
+
+# BigInteger primary keys with autoincrement work natively on Postgres (SERIAL
+# under the hood), but SQLite only autoincrements `INTEGER PRIMARY KEY`. The
+# variant keeps prod on BIGINT while letting the test fixture roll forward ids.
+_BIGINT_AUTOINC = BigInteger().with_variant(Integer(), "sqlite")
 
 
 class Base(DeclarativeBase):
@@ -70,6 +82,39 @@ class AnalystActionType(StrEnum):
     REITERATE = "reiterate"
 
 
+class DecisionSource(StrEnum):
+    """Where a decision snapshot originated.
+
+    SCHEDULED rows come from the cron-driven watchlist job and are the only
+    inputs the delta query considers — keeps interactive dashboard hits
+    (which write ON_DEMAND) from polluting the alert trigger.
+    """
+
+    SCHEDULED = "SCHEDULED"
+    ON_DEMAND = "ON_DEMAND"
+
+
+class AlertType(StrEnum):
+    NEW_STRONG_SIGNAL = "NEW_STRONG_SIGNAL"
+    SIGNIFICANT_SCORE_CHANGE = "SIGNIFICANT_SCORE_CHANGE"
+    STOP_LOSS_TRIGGERED = "STOP_LOSS_TRIGGERED"
+    ACTION_THRESHOLD_CROSSED = "ACTION_THRESHOLD_CROSSED"
+
+
+class AlertSeverity(StrEnum):
+    CRITICAL = "CRITICAL"
+    HIGH = "HIGH"
+    NORMAL = "NORMAL"
+
+
+class AlertStatus(StrEnum):
+    PENDING = "PENDING"
+    SENT = "SENT"
+    FAILED = "FAILED"
+    SKIPPED_DEDUP = "SKIPPED_DEDUP"
+    SKIPPED_NO_CONFIG = "SKIPPED_NO_CONFIG"
+
+
 # =====================================================================
 # Raw data
 # =====================================================================
@@ -83,7 +128,7 @@ class MacroIndicator(Base):
     source: Mapped[str] = mapped_column(String(32), primary_key=True)
     value: Mapped[float] = mapped_column(Numeric(20, 6), nullable=False)
     fetched_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("now()"), nullable=False
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
 
@@ -105,7 +150,7 @@ class Price(Base):
 class InsiderTransaction(Base):
     __tablename__ = "insider_transactions"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGINT_AUTOINC, primary_key=True, autoincrement=True)
     ticker: Mapped[str] = mapped_column(String(16), nullable=False)
     date: Mapped[_date] = mapped_column(Date, nullable=False)
     insider_name: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -117,7 +162,7 @@ class InsiderTransaction(Base):
     price: Mapped[Decimal] = mapped_column(Numeric(18, 6), nullable=False)
     value: Mapped[Decimal] = mapped_column(Numeric(22, 2), nullable=False)
     fetched_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("now()"), nullable=False
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
     __table_args__ = (
@@ -137,7 +182,7 @@ class InsiderTransaction(Base):
 class AnalystRating(Base):
     __tablename__ = "analyst_ratings"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGINT_AUTOINC, primary_key=True, autoincrement=True)
     ticker: Mapped[str] = mapped_column(String(16), nullable=False)
     date: Mapped[_date] = mapped_column(Date, nullable=False)
     firm: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -165,8 +210,8 @@ class EarningsEstimate(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        server_default=text("now()"),
-        onupdate=text("now()"),
+        server_default=func.now(),
+        onupdate=func.now(),
         nullable=False,
     )
 
@@ -174,7 +219,7 @@ class EarningsEstimate(Base):
 class NewsArticle(Base):
     __tablename__ = "news_articles"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGINT_AUTOINC, primary_key=True, autoincrement=True)
     ticker: Mapped[str | None] = mapped_column(String(16))  # null for macro/market-wide news
     date: Mapped[_date] = mapped_column(Date, nullable=False)
     source: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -214,17 +259,17 @@ class OnchainMetric(Base):
 class LayerScore(Base):
     __tablename__ = "layer_scores"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGINT_AUTOINC, primary_key=True, autoincrement=True)
     ticker: Mapped[str] = mapped_column(String(16), nullable=False)
     layer: Mapped[LayerType] = mapped_column(SAEnum(LayerType, name="layer_type"), nullable=False)
     date: Mapped[_date] = mapped_column(Date, nullable=False)
     score: Mapped[float] = mapped_column(Numeric(5, 4), nullable=False)
     pillars_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'")
+        _JSONB, nullable=False, server_default=text("'{}'")
     )
     regime: Mapped[str | None] = mapped_column(String(32))  # only populated for layer="macro"
     computed_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("now()"), nullable=False
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
     __table_args__ = (
@@ -236,37 +281,69 @@ class LayerScore(Base):
 class Decision(Base):
     __tablename__ = "decisions"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGINT_AUTOINC, primary_key=True, autoincrement=True)
     ticker: Mapped[str] = mapped_column(String(16), nullable=False)
     date: Mapped[_date] = mapped_column(Date, nullable=False)
     total_score: Mapped[float] = mapped_column(Numeric(5, 4), nullable=False)
+    # Per-layer scores broken out for fast delta queries. Numeric(5,4) fits the
+    # -3.0 Layer-2 elimination sentinel.
+    layer1_score: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    layer2_score: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    layer3_score: Mapped[float | None] = mapped_column(Numeric(5, 4))
+    # Map of pillar_name -> score across all layers; mirrors layers_json but
+    # in a delta-friendly shape (one flat dict).
+    pillar_scores: Mapped[dict[str, Any]] = mapped_column(
+        _JSONB, nullable=False, server_default=text("'{}'")
+    )
     action: Mapped[ActionType] = mapped_column(
         SAEnum(ActionType, name="action_type"), nullable=False
     )
+    # Action *before* the SPEC §11 risk overlay ran. Nullable for back-compat
+    # with rows created before this column existed.
+    pre_overlay_action: Mapped[ActionType | None] = mapped_column(
+        SAEnum(ActionType, name="action_type"),
+    )
     position_size: Mapped[float] = mapped_column(Numeric(6, 2), nullable=False)  # % of portfolio
+    confidence: Mapped[float | None] = mapped_column(Numeric(4, 3))
+    pillars_active: Mapped[int | None] = mapped_column(Integer)
+    # Current price at decision time — the anchor for outcome tracking.
+    entry_price: Mapped[float | None] = mapped_column(Numeric(18, 6))
     reasoning_md: Mapped[str | None] = mapped_column(Text)
     layers_json: Mapped[dict[str, Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'")
+        _JSONB, nullable=False, server_default=text("'{}'")
     )
-    timing_plan_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
-    confidence: Mapped[float | None] = mapped_column(Numeric(4, 3))
+    timing_plan_json: Mapped[dict[str, Any] | None] = mapped_column(_JSONB)
     risk_overrides: Mapped[list[dict[str, Any]]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'[]'")
+        _JSONB, nullable=False, server_default=text("'[]'")
     )
     claude_overrides: Mapped[list[str]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'[]'")
+        _JSONB, nullable=False, server_default=text("'[]'")
+    )
+    raw_signals: Mapped[dict[str, Any]] = mapped_column(
+        _JSONB, nullable=False, server_default=text("'{}'")
+    )
+    portfolio_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        _JSONB, nullable=False, server_default=text("'{}'")
+    )
+    app_version: Mapped[str | None] = mapped_column(String(32))
+    source: Mapped[DecisionSource] = mapped_column(
+        SAEnum(DecisionSource, name="decision_source"),
+        nullable=False,
+        server_default=text("'ON_DEMAND'"),
     )
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=text("now()"), nullable=False
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
     outcomes: Mapped[list[PredictionOutcome]] = relationship(
         back_populates="decision", cascade="all, delete-orphan"
     )
 
+    # Note: no UniqueConstraint(ticker, date) — multiple snapshots per day are
+    # required to support delta detection (compare new vs latest previous).
     __table_args__ = (
         Index("ix_decisions_ticker_date", "ticker", "date"),
-        UniqueConstraint("ticker", "date", name="uq_decisions_ticker_date"),
+        Index("ix_decisions_ticker_created_at", "ticker", "created_at"),
     )
 
 
@@ -278,7 +355,7 @@ class Decision(Base):
 class PredictionOutcome(Base):
     __tablename__ = "predictions_outcomes"
 
-    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    id: Mapped[int] = mapped_column(_BIGINT_AUTOINC, primary_key=True, autoincrement=True)
     decision_id: Mapped[int] = mapped_column(
         BigInteger,
         ForeignKey("decisions.id", ondelete="CASCADE"),
@@ -298,6 +375,51 @@ class PredictionOutcome(Base):
     )
 
 
+class Alert(Base):
+    """Outbound alert row — one per decision-trigger after de-dup.
+
+    Created by `evaluate_and_enqueue_alerts` in status=PENDING, mutated to
+    SENT/FAILED by `process_pending_alerts` once the Telegram dispatcher
+    runs. SKIPPED_DEDUP and SKIPPED_NO_CONFIG are inserted directly
+    (never PENDING) and exist purely for the audit trail.
+    """
+
+    __tablename__ = "alerts"
+
+    id: Mapped[int] = mapped_column(_BIGINT_AUTOINC, primary_key=True, autoincrement=True)
+    ticker: Mapped[str] = mapped_column(String(16), nullable=False)
+    decision_id: Mapped[int] = mapped_column(
+        BigInteger,
+        ForeignKey("decisions.id"),  # NO CASCADE — preserve audit trail
+        nullable=False,
+    )
+    alert_type: Mapped[AlertType] = mapped_column(
+        SAEnum(AlertType, name="alert_type"), nullable=False
+    )
+    severity: Mapped[AlertSeverity] = mapped_column(
+        SAEnum(AlertSeverity, name="alert_severity"), nullable=False
+    )
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        _JSONB, nullable=False, server_default=text("'{}'")
+    )
+    status: Mapped[AlertStatus] = mapped_column(
+        SAEnum(AlertStatus, name="alert_status"),
+        nullable=False,
+        server_default=text("'PENDING'"),
+    )
+    telegram_message_id: Mapped[int | None] = mapped_column(BigInteger)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        Index("ix_alerts_ticker_type_created", "ticker", "alert_type", "created_at"),
+        Index("ix_alerts_status_created", "status", "created_at"),
+    )
+
+
 class AnalystAccuracy(Base):
     __tablename__ = "analyst_accuracy"
 
@@ -305,8 +427,8 @@ class AnalystAccuracy(Base):
     analyst: Mapped[str] = mapped_column(String(128), primary_key=True)
     last_updated: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
-        server_default=text("now()"),
-        onupdate=text("now()"),
+        server_default=func.now(),
+        onupdate=func.now(),
         nullable=False,
     )
     hit_rate_3m: Mapped[float | None] = mapped_column(Numeric(5, 4))
@@ -322,6 +444,10 @@ __all__ = [
     "ActionType",
     "InsiderTxnType",
     "AnalystActionType",
+    "DecisionSource",
+    "AlertType",
+    "AlertSeverity",
+    "AlertStatus",
     # Raw data
     "MacroIndicator",
     "Price",
@@ -337,4 +463,6 @@ __all__ = [
     # Tracking
     "PredictionOutcome",
     "AnalystAccuracy",
+    # Alerts
+    "Alert",
 ]
