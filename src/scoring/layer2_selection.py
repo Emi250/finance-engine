@@ -1261,11 +1261,31 @@ def _apply_layer2_weight_override(
         layer-level weighted sum.
 
     Both default to the production constants when None.
+
+    NOTE: this rebuild assumes every pillar's score is `sum(s.score * s.weight)`
+    (linear aggregation). If any pillar moves to a non-linear aggregator
+    (max, threshold, regime-conditional, etc.), the re-sum below silently
+    diverges from the pillar's real score. Extend by delegating back to the
+    pillar's own combine fn rather than re-summing here.
     """
     if override is None:
         return pillars
     sig_override = override.layer2_signal_weights or {}
     pillar_weight_override = override.layer2_pillar_weights or {}
+
+    known_pillars = {p.pillar for p in pillars}
+    for unknown_pillar in set(sig_override) - known_pillars:
+        logger.warning(
+            "layer2_signal_weights_override_unknown_pillar",
+            unknown=unknown_pillar,
+            known=sorted(known_pillars),
+        )
+    for unknown_pillar in set(pillar_weight_override) - known_pillars:
+        logger.warning(
+            "layer2_pillar_weights_override_unknown_pillar",
+            unknown=unknown_pillar,
+            known=sorted(known_pillars),
+        )
 
     out: list[PillarScore] = []
     for pillar in pillars:
@@ -1273,6 +1293,15 @@ def _apply_layer2_weight_override(
         new_score = pillar.score
         if pillar.pillar in sig_override:
             new_weights = sig_override[pillar.pillar]
+            known_signals = {s.name for s in pillar.signals}
+            unknown_signals = set(new_weights) - known_signals
+            if unknown_signals:
+                logger.warning(
+                    "layer2_signal_weights_override_unknown_signals",
+                    pillar=pillar.pillar,
+                    unknown=sorted(unknown_signals),
+                    known=sorted(known_signals),
+                )
             new_signals = [
                 (
                     s.model_copy(update={"weight": new_weights[s.name]})

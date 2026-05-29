@@ -16,9 +16,27 @@ total). This proves the override flows through `_run_layers` → `compute_layer3
 from __future__ import annotations
 
 import pytest
+from src.backtest.weights_config import WeightsConfig
 from src.scoring.decision_engine import compute_decision
 
 from tests.scoring.fixtures import build_minimal_sources
+
+
+def _strip_timestamps(obj: object) -> object:
+    """Recursively drop wall-clock fields so structural diffs aren't masked.
+
+    `Signal.timestamp` and `LayerScore.computed_at` are stamped from
+    `datetime.now(UTC)` inside `run_layer1` and friends regardless of any
+    `as_of` we pass, so two back-to-back runs will always differ in those
+    cells. Excluding them lets us assert true structural equality of scores,
+    weights, signals, pillars, regime, and metadata.
+    """
+    drop = {"timestamp", "computed_at"}
+    if isinstance(obj, dict):
+        return {k: _strip_timestamps(v) for k, v in obj.items() if k not in drop}
+    if isinstance(obj, list):
+        return [_strip_timestamps(v) for v in obj]
+    return obj
 
 
 @pytest.mark.asyncio
@@ -42,12 +60,16 @@ async def test_weights_override_none_is_identical() -> None:
     assert dec_a.action == dec_b.action
     assert dec_a.confidence == dec_b.confidence
     assert raw_a == raw_b
+    # Deep-structure equality (sans wall-clock timestamps) catches the silent
+    # regressions where totals happen to coincide but per-layer or per-signal
+    # weights or scores drifted.
+    assert _strip_timestamps([layer.model_dump() for layer in dec_a.layers]) == (
+        _strip_timestamps([layer.model_dump() for layer in dec_b.layers])
+    )
 
 
 @pytest.mark.asyncio
 async def test_layer_weight_override_changes_total_score() -> None:
-    from src.backtest.weights_config import WeightsConfig
-
     fred, yfin, oi = build_minimal_sources(ticker="MSFT")
     base, _, _ = await compute_decision("MSFT", fred=fred, yfin=yfin, openinsider=oi, persist=False)
 
@@ -69,14 +91,17 @@ async def test_layer_weight_override_changes_total_score() -> None:
 async def test_layer3_signal_weight_override_changes_timing_layer_score() -> None:
     """Reweighting Layer 3 signals must actually change Layer 3's score.
 
-    Production weights spread 0.55 across the two implemented daily-based
-    signals (support_resistance_distance=0.25, realized_vol_regime=0.15) plus
-    rsi_weekly=0.20. Shifting all weight onto realized_vol_regime, which the
-    fixture's flat-price history scores as 0, drives the layer to ~0 while the
-    baseline lands above 0 from the +2 support_resistance_distance score.
+    Production weights (`src/scoring/layer3_timing.py:50-56`) put 0.60 on the
+    three implemented signals (support_resistance_distance=0.25,
+    rsi_weekly=0.20, realized_vol_regime=0.15) with the remaining 0.40 on
+    stubs that score 0. With the fixture's flat 60-point daily series,
+    `realized_vol_regime` hits the missing-data branch in
+    `src/scoring/layer3_timing.py:296-308` and scores 0 too, so the baseline
+    layer score comes almost entirely from `support_resistance_distance`.
+    Shifting all weight onto `realized_vol_regime` therefore drives the layer
+    toward 0 while the baseline lands above it. The exact numbers don't
+    matter for the assertion — we only need the two layer scores to differ.
     """
-    from src.backtest.weights_config import WeightsConfig
-
     fred, yfin, oi = build_minimal_sources(ticker="MSFT")
     base, _, _ = await compute_decision("MSFT", fred=fred, yfin=yfin, openinsider=oi, persist=False)
     base_timing = next(layer for layer in base.layers if layer.layer == "timing")

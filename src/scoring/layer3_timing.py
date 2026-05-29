@@ -397,10 +397,23 @@ def aggregate_layer3(signals: list[Signal], as_of: datetime) -> LayerScore:
 def _apply_layer3_weight_override(
     signals: list[Signal], override: WeightsConfig | None
 ) -> list[Signal]:
-    """If `override.layer3_signal_weights` is set, replace each signal's weight."""
+    """If `override.layer3_signal_weights` is set, replace each signal's weight.
+
+    Logs a warning for any override key that doesn't match a real signal name —
+    the production weight survives, but a silent typo (e.g. `rsi_week`) would
+    otherwise look like the override "worked" while changing nothing.
+    """
     if override is None or override.layer3_signal_weights is None:
         return signals
     weights = override.layer3_signal_weights
+    known = {sig.name for sig in signals}
+    unknown = set(weights) - known
+    if unknown:
+        logger.warning(
+            "layer3_weight_override_unknown_signals",
+            unknown=sorted(unknown),
+            known=sorted(known),
+        )
     out: list[Signal] = []
     for sig in signals:
         if sig.name in weights and sig.weight != weights[sig.name]:

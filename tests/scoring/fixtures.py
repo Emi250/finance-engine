@@ -27,9 +27,9 @@ from src.sources.yfinance_src import (
 )
 
 
-def _daily(close: float, volume: int, n: int = 60) -> PriceHistory:
+def _daily(close: float, volume: int, ticker: str = "X", n: int = 60) -> PriceHistory:
     return PriceHistory(
-        ticker="X",
+        ticker=ticker,
         interval="1d",
         points=[
             PricePoint(
@@ -45,9 +45,9 @@ def _daily(close: float, volume: int, n: int = 60) -> PriceHistory:
     )
 
 
-def _weekly(close: float, n: int = 260) -> PriceHistory:
+def _weekly(close: float, ticker: str = "X", n: int = 260) -> PriceHistory:
     return PriceHistory(
-        ticker="X",
+        ticker=ticker,
         interval="1wk",
         points=[
             PricePoint(
@@ -90,22 +90,24 @@ def _make_fred_stub() -> MagicMock:
     return stub
 
 
-def _make_yfin_stub() -> MagicMock:
-    daily = _daily(100.0, 10_000_000)
-    weekly = _weekly(100.0)
+def _make_yfin_stub(ticker: str = "X") -> MagicMock:
+    daily = _daily(100.0, 10_000_000, ticker=ticker)
+    weekly = _weekly(100.0, ticker=ticker)
     stub = MagicMock()
     stub.fetch_history = AsyncMock(
         side_effect=lambda ticker, period, interval, **kw: daily if interval == "1d" else weekly
     )
     stub.fetch_company_info = AsyncMock(
-        return_value=CompanyInfo(ticker="X", market_cap=3_000_000_000_000)
+        return_value=CompanyInfo(ticker=ticker, market_cap=3_000_000_000_000)
     )
     stub.fetch_eps_trend = AsyncMock(
-        return_value=EpsTrend(ticker="X", current_q_estimate=1.65, current_q_estimate_90d_ago=1.50)
+        return_value=EpsTrend(
+            ticker=ticker, current_q_estimate=1.65, current_q_estimate_90d_ago=1.50
+        )
     )
     stub.fetch_earnings_history = AsyncMock(
         return_value=EarningsHistory(
-            ticker="X",
+            ticker=ticker,
             quarters=[
                 EarningsSurprise(
                     quarter_date=date(2026, 1, 25),
@@ -118,7 +120,7 @@ def _make_yfin_stub() -> MagicMock:
     )
     stub.fetch_quarterly_revenue = AsyncMock(
         return_value=QuarterlyRevenue(
-            ticker="X",
+            ticker=ticker,
             quarters=[
                 (date(2026, 1, 31), 100.0),
                 (date(2025, 10, 31), 95.0),
@@ -128,8 +130,8 @@ def _make_yfin_stub() -> MagicMock:
             ],
         )
     )
-    stub.fetch_short_interest = AsyncMock(return_value=ShortInterest(ticker="X"))
-    stub.fetch_valuation_info = AsyncMock(return_value=ValuationInfo(ticker="X"))
+    stub.fetch_short_interest = AsyncMock(return_value=ShortInterest(ticker=ticker))
+    stub.fetch_valuation_info = AsyncMock(return_value=ValuationInfo(ticker=ticker))
     stub.fetch_nearest_put_call_ratio = AsyncMock(return_value=None)
     stub.fetch_sector = AsyncMock(return_value="Technology")
     stub.fetch_current_price = AsyncMock(return_value=100.0)
@@ -162,6 +164,9 @@ def _make_openinsider_stub(
     return stub
 
 
+NOW = datetime(2026, 5, 25, 12, 0, tzinfo=UTC)
+
+
 def build_minimal_sources(
     ticker: str = "MSFT",
 ) -> tuple[MagicMock, MagicMock, MagicMock]:
@@ -169,12 +174,10 @@ def build_minimal_sources(
 
     Deterministic + offline. Suitable for any test that needs an end-to-end
     decision but does not care about the actual scores — only the wiring.
+    The yfinance payloads echo the supplied `ticker` so the embedded Pydantic
+    models stay self-consistent under model_dump comparisons.
     """
-    del ticker  # signature placeholder; payloads are ticker-independent.
-    return _make_fred_stub(), _make_yfin_stub(), _make_openinsider_stub()
+    return _make_fred_stub(), _make_yfin_stub(ticker=ticker), _make_openinsider_stub()
 
 
-__all__ = ["build_minimal_sources", "NOW"]
-
-
-NOW = datetime(2026, 5, 25, 12, 0, tzinfo=UTC)
+__all__ = ["NOW", "build_minimal_sources"]

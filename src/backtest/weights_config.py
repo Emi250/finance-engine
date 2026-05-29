@@ -20,6 +20,23 @@ from typing import Self
 import yaml  # type: ignore[import-untyped]
 from pydantic import BaseModel, model_validator
 
+#: Canonical layer names. `layer_weights` must use exactly this key set —
+#: extras or missing keys break the layer aggregator (KeyError or silent zero
+#: depending on the call site).
+ALLOWED_LAYER_KEYS: frozenset[str] = frozenset({"macro", "selection", "timing"})
+
+
+def _validate_weight_dict(name: str, weights: dict[str, float]) -> None:
+    """Shared rules for any weight dict: non-empty, non-negative, sums to 1.0."""
+    if not weights:
+        raise ValueError(f"{name} must not be empty (use None to keep production defaults)")
+    negatives = {k: v for k, v in weights.items() if v < 0.0}
+    if negatives:
+        raise ValueError(f"{name} has negative weight(s): {negatives}")
+    total = sum(weights.values())
+    if abs(total - 1.0) > 1e-4:
+        raise ValueError(f"{name} must sum to 1.0 (got {total})")
+
 
 class WeightsConfig(BaseModel):
     """Optional overrides. Any field left None falls back to production defaults."""
@@ -31,19 +48,32 @@ class WeightsConfig(BaseModel):
     layer3_signal_weights: dict[str, float] | None = None
 
     @model_validator(mode="after")
-    def _validate_sums(self) -> Self:
+    def _validate_weights(self) -> Self:
         for name, weights in (
             ("layer_weights", self.layer_weights),
             ("layer1_signal_weights", self.layer1_signal_weights),
             ("layer2_pillar_weights", self.layer2_pillar_weights),
             ("layer3_signal_weights", self.layer3_signal_weights),
         ):
-            if weights is not None and abs(sum(weights.values()) - 1.0) > 1e-4:
-                raise ValueError(f"{name} must sum to 1.0 (got {sum(weights.values())})")
+            if weights is not None:
+                _validate_weight_dict(name, weights)
+
+        if self.layer_weights is not None:
+            extra = set(self.layer_weights) - ALLOWED_LAYER_KEYS
+            missing = ALLOWED_LAYER_KEYS - set(self.layer_weights)
+            if extra or missing:
+                raise ValueError(
+                    f"layer_weights must use exactly {sorted(ALLOWED_LAYER_KEYS)}"
+                    f" (extra={sorted(extra)}, missing={sorted(missing)})"
+                )
+
         if self.layer2_signal_weights is not None:
+            if not self.layer2_signal_weights:
+                raise ValueError(
+                    "layer2_signal_weights must not be empty (use None to keep production defaults)"
+                )
             for pillar, group in self.layer2_signal_weights.items():
-                if abs(sum(group.values()) - 1.0) > 1e-4:
-                    raise ValueError(f"layer2_signal_weights[{pillar}] must sum to 1.0")
+                _validate_weight_dict(f"layer2_signal_weights[{pillar}]", group)
         return self
 
     def stable_hash(self) -> str:
