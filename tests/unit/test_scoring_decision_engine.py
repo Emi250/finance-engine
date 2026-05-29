@@ -6,7 +6,14 @@ from datetime import UTC, date, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from src.scoring.base import ActionType, LayerScore, PillarScore
+from src.scoring.base import (
+    BUY_FAMILY,
+    ActionType,
+    EntryStep,
+    LayerScore,
+    PillarScore,
+    TimingPlan,
+)
 from src.scoring.decision_engine import (
     LAYER_WEIGHTS,
     compute_confidence,
@@ -637,3 +644,134 @@ async def test_compute_decision_no_overrides_with_empty_portfolio() -> None:
 
     # Empty portfolio default (100k cash, no positions) → no rule fires.
     assert decision.risk_overrides == []
+
+
+# ===== timing_advisor injection (SPEC §9 Mode 2) =====
+
+
+def _fake_plan() -> TimingPlan:
+    return TimingPlan(
+        timing_advice="act_now",
+        entries=[EntryStep(pct_of_target=100, trigger="market_open")],
+        stop_loss_price=90.0,
+        stop_loss_pct=-15.0,
+        no_go_conditions=["VIX>25", "gap_up>3%"],
+        upcoming_events=[],
+        narrative="x",
+        generated_at=NOW,
+    )
+
+
+@pytest.mark.asyncio
+async def test_compute_decision_no_timing_plan_without_advisor() -> None:
+    """Default (no advisor injected) → engine stays deterministic, timing_plan None."""
+    fred = _make_fred_stub()
+    yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
+    openinsider = _make_openinsider_stub()
+
+    decision, _, _delta = await compute_decision(
+        "MSFT", fred=fred, yfin=yfin, openinsider=openinsider, db=None, persist=False
+    )
+
+    assert decision.timing_plan is None
+
+
+@pytest.mark.asyncio
+async def test_compute_decision_injected_advisor_gated_by_action() -> None:
+    """Injected advisor runs only for BUY-family actions; attaches plan + overrides."""
+    fred = _make_fred_stub()
+    yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
+    openinsider = _make_openinsider_stub()
+
+    seen: list[ActionType] = []
+
+    async def fake_advisor(decision, raw_signals, portfolio, prices, sector):  # noqa: ANN001
+        seen.append(decision.action)
+        return _fake_plan(), ["clamp override applied"]
+
+    decision, _, _delta = await compute_decision(
+        "MSFT",
+        fred=fred,
+        yfin=yfin,
+        openinsider=openinsider,
+        db=None,
+        persist=False,
+        timing_advisor=fake_advisor,
+    )
+
+    if decision.action in BUY_FAMILY:
+        assert seen == [decision.action]
+        assert decision.timing_plan is not None
+        assert decision.timing_plan.timing_advice == "act_now"
+        assert "clamp override applied" in decision.claude_overrides
+    else:
+        assert seen == []
+        assert decision.timing_plan is None
+
+
+@pytest.mark.asyncio
+async def test_compute_decision_injected_advisor_attaches_on_strong_buy() -> None:
+    """Deterministic BUY (insider cluster) → advisor invoked + plan attached."""
+    fred = _make_fred_stub()
+    yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
+    buys = [
+        InsiderTransaction(
+            ticker="MSFT",
+            filing_date=date(2026, 5, 20),
+            date=date(2026, 5, 20),
+            insider_name=name,
+            role="CEO",
+            transaction_type="P",
+            shares=1000,
+            price=100.0,
+            value_usd=100_000.0,
+        )
+        for name in ("Alice", "Bob", "Carol")
+    ]
+    openinsider = _make_openinsider_stub(buys)
+
+    called = False
+
+    async def fake_advisor(decision, raw_signals, portfolio, prices, sector):  # noqa: ANN001
+        nonlocal called
+        called = True
+        return _fake_plan(), []
+
+    decision, _, _delta = await compute_decision(
+        "MSFT",
+        fred=fred,
+        yfin=yfin,
+        openinsider=openinsider,
+        db=None,
+        persist=False,
+        as_of=NOW,
+        timing_advisor=fake_advisor,
+    )
+
+    assert decision.action in BUY_FAMILY
+    assert called is True
+    assert decision.timing_plan is not None
+
+
+@pytest.mark.asyncio
+async def test_compute_decision_advisor_failure_degrades_gracefully() -> None:
+    """A raising advisor must never block the decision — timing_plan stays None."""
+    fred = _make_fred_stub()
+    yfin = _make_yfin_stub(daily=_daily(100.0, 10_000_000), weekly=_weekly(100.0))
+    openinsider = _make_openinsider_stub()
+
+    async def boom(decision, raw_signals, portfolio, prices, sector):  # noqa: ANN001
+        raise RuntimeError("gemini exploded")
+
+    decision, _, _delta = await compute_decision(
+        "MSFT",
+        fred=fred,
+        yfin=yfin,
+        openinsider=openinsider,
+        db=None,
+        persist=False,
+        timing_advisor=boom,
+    )
+
+    assert decision.timing_plan is None  # degraded, but decision still produced
+    assert decision.action is not None

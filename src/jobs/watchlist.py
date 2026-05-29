@@ -16,12 +16,13 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 
 import structlog
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from src.ai.decision_advisor import synthesize_full_decision
+from src.ai.decision_advisor import generate_timing_plan, synthesize_full_decision
 from src.alerts.dispatcher import evaluate_and_enqueue_alerts
 from src.alerts.telegram_client import TelegramClient
 from src.alerts.worker import ProcessSummary, process_pending_alerts
@@ -29,6 +30,7 @@ from src.api.dependencies import (
     get_fred_source,
     get_google_trends_source,
     get_openinsider_source,
+    get_sec_edgar_source,
     get_yfinance_source,
 )
 from src.config import settings
@@ -101,6 +103,16 @@ async def _process_one_ticker(
     yfin = get_yfinance_source()
     openinsider = get_openinsider_source()
     google_trends = get_google_trends_source()
+    sec_edgar = get_sec_edgar_source()
+
+    # Attach a timing plan (SPEC §9 Mode 2) only when synthesis is enabled —
+    # both are AI steps and the scheduled run wants them together. The advisor
+    # runs inside `compute_decision`, so the persisted snapshot carries the plan.
+    timing_advisor = (
+        partial(generate_timing_plan, watchlist={t.upper() for t in settings.watchlist})
+        if with_synthesis
+        else None
+    )
 
     try:
         decision, raw_signals, delta = await compute_decision(
@@ -109,9 +121,11 @@ async def _process_one_ticker(
             yfin=yfin,
             openinsider=openinsider,
             google_trends=google_trends,
+            sec_edgar=sec_edgar,
             db=session,
             persist=True,
             source=DecisionSource.SCHEDULED,
+            timing_advisor=timing_advisor,
         )
     except Exception as exc:  # noqa: BLE001
         log.exception("watchlist_ticker_failed", error=str(exc)[:500])

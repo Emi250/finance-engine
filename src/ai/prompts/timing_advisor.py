@@ -18,6 +18,10 @@ Notas Gemini vs Claude:
 - Gemini drifte más de format → constraints reforzados con FORMAT LOCK
 """
 
+from __future__ import annotations
+
+from src.ai.schemas import Decision, MarketContext, TimingPortfolioView
+
 TIMING_ADVISOR_SYSTEM_PROMPT = """\
 <role>
 You are the Tactical Timing Advisor for a deterministic investment decision engine.
@@ -240,7 +244,11 @@ TIMING_PLAN_FUNCTION = {
 }
 
 
-def format_timing_context(decision, market_context, portfolio) -> str:
+def format_timing_context(
+    decision: Decision,
+    market_context: MarketContext,
+    portfolio: TimingPortfolioView,
+) -> str:
     """Formats user message for the timing advisor."""
     from textwrap import dedent
 
@@ -278,10 +286,10 @@ def format_timing_context(decision, market_context, portfolio) -> str:
         </upcoming_events>
 
         <portfolio_state>
-        current_position_in_ticker_pct: {portfolio.position_pct(decision.ticker):.2f}%
+        current_position_in_ticker_pct: {portfolio.position_pct:.2f}%
         cash_pct: {portfolio.cash_pct:.2f}%
-        sector_exposure_pct: {portfolio.sector_pct(decision.ticker):.2f}%
-        days_since_last_alert: {portfolio.days_since_last_alert(decision.ticker)}
+        sector_exposure_pct: {portfolio.sector_pct:.2f}%
+        days_since_last_alert: {portfolio.days_since_last_alert}
         </portfolio_state>
 
         Generá el TimingPlan llamando a la función generate_timing_plan.

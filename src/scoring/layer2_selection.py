@@ -10,9 +10,13 @@ sentiment_contrarian, valuation) will plug into next sprint.
 | Signal                 | Weight | Status                                      |
 |------------------------|--------|---------------------------------------------|
 | insider_cluster_buying | 0.40   | **Implemented** from `InsiderTransaction[]` |
-| 13f_top_funds_delta    | 0.35   | Hardcoded neutral (0) — WhaleWisdom pending |
-| 13d_13g_filings        | 0.15   | Hardcoded neutral (0) — SEC EDGAR pending   |
-| congressional_buys     | 0.10   | Hardcoded neutral (0) — CapitolTrades pending |
+| 13f_top_funds_delta    | 0.35   | Stub (0) — needs WhaleWisdom / 13F CUSIP map |
+| 13d_13g_filings        | 0.15   | **Implemented** from SEC EDGAR (`Sec13DResult`) |
+| congressional_buys     | 0.10   | Stub (0) — needs CapitolTrades scraping     |
+
+When `filings_13d_13g` is not supplied, `13d_13g_filings` falls back to a
+neutral pending placeholder (interface unchanged). The two remaining stubs
+contribute `score=0 * weight` — honest muting, no renormalization.
 
 ### insider_cluster_buying scoring
 
@@ -53,6 +57,7 @@ from src.scoring.filters import TickerFilterInput, apply_filters
 from src.sources.base import SourceError
 from src.sources.google_trends import TrendSeries
 from src.sources.openinsider import InsiderTransaction
+from src.sources.sec_edgar import Sec13DResult
 from src.sources.yfinance_src import (
     EarningsHistory,
     EpsTrend,
@@ -66,6 +71,7 @@ if TYPE_CHECKING:
     from src.sources.fred import FredSource
     from src.sources.google_trends import GoogleTrendsSource
     from src.sources.openinsider import OpenInsiderSource
+    from src.sources.sec_edgar import SecEdgarSource
     from src.sources.yfinance_src import YFinanceSource
 
 logger = structlog.get_logger(__name__)
@@ -167,6 +173,45 @@ def _build_signal(
     )
 
 
+# ===== 13d_13g_filings =====
+
+
+def _13d_13g_score(result: Sec13DResult | None) -> tuple[float, dict[str, object]]:
+    """Score the `13d_13g_filings` signal from recent SC 13D/13G filings.
+
+    Contrarian/smart-money direction: a *new* >5% beneficial-ownership filing
+    is bullish accumulation. We can't tell increases from exits without parsing
+    the document, so we never score negative — amendments score mildly positive.
+
+      - new SC 13D (activist stake)        → +2
+      - new SC 13G (passive >5% holder)    → +1
+      - only "/A" amendments in window     → +0.5
+      - none / unmapped / not wired        → 0
+    """
+    if result is None:
+        return 0.0, {"pending": True}
+    if result.unmapped:
+        return 0.0, {"missing_data": True, "reason": "ticker not in SEC company_tickers map"}
+
+    if result.has_original_13d:
+        score = 2.0
+    elif result.has_original_13g:
+        score = 1.0
+    elif result.has_any:
+        score = 0.5
+    else:
+        score = 0.0
+
+    meta: dict[str, object] = {
+        "filings_count": len(result.filings),
+        "has_original_13d": result.has_original_13d,
+        "has_original_13g": result.has_original_13g,
+        "forms": [f.form for f in result.filings],
+        "cik": result.cik,
+    }
+    return score, meta
+
+
 # ===== Pillar scorer =====
 
 
@@ -174,13 +219,17 @@ def score_smart_money(
     ticker: str,
     insider_transactions: list[InsiderTransaction],
     as_of: datetime,
+    filings_13d_13g: Sec13DResult | None = None,
 ) -> PillarScore:
     """Compute the smart_money `PillarScore` for one ticker.
 
-    Only `insider_cluster_buying` is computed from real data. The remaining
-    three signals are emitted as neutral (`score=0`) placeholders with a
-    metadata flag (`pending=True`) so the scoring pipeline can render them as
-    "not yet wired" without changing the pillar's interface.
+    `insider_cluster_buying` and (when `filings_13d_13g` is supplied)
+    `13d_13g_filings` are scored from real data. The remaining two signals
+    (`13f_top_funds_delta`, `congressional_buys`) stay as neutral (`score=0`)
+    placeholders with `pending=True` — they need paid / scraped sources
+    (WhaleWisdom, CapitolTrades) not yet wired. When `filings_13d_13g` is
+    `None` the 13D/13G signal also renders as a pending placeholder, so the
+    pillar interface is unchanged for callers that don't pass SEC data.
     """
     cluster_score, cluster_meta = _insider_cluster_score(insider_transactions, as_of.date())
 
@@ -194,6 +243,18 @@ def score_smart_money(
         metadata={**cluster_meta, "lookback_days": INSIDER_LOOKBACK_DAYS},
     )
 
+    sec_score, sec_meta = _13d_13g_score(filings_13d_13g)
+    sec_filings_count = len(filings_13d_13g.filings) if filings_13d_13g is not None else 0
+    sec_signal = _build_signal(
+        name="13d_13g_filings",
+        value=float(sec_filings_count),
+        score=sec_score,
+        weight=SMART_MONEY_WEIGHTS["13d_13g_filings"],
+        source="sec_edgar",
+        timestamp=as_of,
+        metadata=sec_meta,
+    )
+
     placeholders = [
         _build_signal(
             name="13f_top_funds_delta",
@@ -201,15 +262,6 @@ def score_smart_money(
             score=0.0,
             weight=SMART_MONEY_WEIGHTS["13f_top_funds_delta"],
             source="whalewisdom",
-            timestamp=as_of,
-            metadata={"pending": True},
-        ),
-        _build_signal(
-            name="13d_13g_filings",
-            value=0.0,
-            score=0.0,
-            weight=SMART_MONEY_WEIGHTS["13d_13g_filings"],
-            source="sec_edgar",
             timestamp=as_of,
             metadata={"pending": True},
         ),
@@ -224,7 +276,7 @@ def score_smart_money(
         ),
     ]
 
-    signals = [insider_signal, *placeholders]
+    signals = [insider_signal, sec_signal, *placeholders]
     pillar_score = sum(s.score * s.weight for s in signals)
     # Clamp tiny float drift to satisfy Pydantic's [-2, 2] bound.
     pillar_score = max(-2.0, min(2.0, pillar_score))
@@ -1178,6 +1230,23 @@ async def _safe_fetch_trend(
         return None
 
 
+async def _safe_fetch_13d_13g(
+    ticker: str, sec_edgar: SecEdgarSource | None, as_of: datetime
+) -> Sec13DResult | None:
+    """Best-effort SEC 13D/13G fetch. Returns None (→ pending signal) on failure.
+
+    SEC EDGAR is free but rate-limited; a transient failure must never kill a
+    scoring run, so we swallow `SourceError` and degrade the signal to pending.
+    """
+    if sec_edgar is None:
+        return None
+    try:
+        return await sec_edgar.fetch_recent_13d_13g(ticker, as_of=as_of)
+    except SourceError as exc:
+        logger.warning("sec_edgar_fetch_failed", ticker=ticker, error=str(exc)[:200])
+        return None
+
+
 async def compute_layer2(
     ticker: str,
     *,
@@ -1185,6 +1254,7 @@ async def compute_layer2(
     openinsider: OpenInsiderSource,
     fred: FredSource | None = None,
     google_trends: GoogleTrendsSource | None = None,
+    sec_edgar: SecEdgarSource | None = None,
     market_cap: float | None = None,
     as_of: datetime | None = None,
 ) -> LayerScore:
@@ -1236,6 +1306,7 @@ async def compute_layer2(
     valuation_info_task = asyncio.create_task(yfin.fetch_valuation_info(normalized))
     put_call_ratio_task = asyncio.create_task(yfin.fetch_nearest_put_call_ratio(normalized))
     trend_task = asyncio.create_task(_safe_fetch_trend(normalized, google_trends))
+    filings_13d_task = asyncio.create_task(_safe_fetch_13d_13g(normalized, sec_edgar, ts))
     ten_year_task: asyncio.Task[float | None] = asyncio.create_task(
         fred.fetch_dgs10_latest() if fred is not None else _resolve_none()
     )
@@ -1246,9 +1317,10 @@ async def compute_layer2(
     valuation_info = await valuation_info_task
     put_call_ratio = await put_call_ratio_task
     trend = await trend_task
+    filings_13d_13g = await filings_13d_task
     ten_year_yield_pct = await ten_year_task
 
-    smart_money = score_smart_money(normalized, transactions_90d, ts)
+    smart_money = score_smart_money(normalized, transactions_90d, ts, filings_13d_13g)
     earnings = score_earnings_momentum(
         normalized, eps_trend, earnings_history, quarterly_revenue, ts
     )

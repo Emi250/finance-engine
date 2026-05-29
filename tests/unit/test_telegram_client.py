@@ -188,3 +188,41 @@ def test_all_four_renderers_produce_nonempty_strings_with_ticker_and_ts() -> Non
         assert "MSFT" in text
         # Timestamp footer rendered.
         assert "2026" in text
+
+
+def test_new_strong_renders_timing_plan_block() -> None:
+    """SPEC §13: NEW_STRONG_SIGNAL with a timing plan renders CUÁNDO/STOP/EVENTOS."""
+    payload = {
+        "action": "BUY",
+        "total_score": 1.24,
+        "position_size_pct": 7.5,
+        "top_3_pillars": [{"pillar": "smart_money", "score": 1.5}],
+        "reasoning_excerpt": "Convergencia fuerte.",
+        "timing_plan": {
+            "timing_advice": "scale_in",
+            "entries": [
+                {"pct": 50, "trigger": "market_open", "conditions": []},
+                {"pct": 50, "trigger": "price<=180", "conditions": []},
+            ],
+            "stop_loss_price": 165.0,
+            "stop_loss_pct": -15.0,
+            "no_go_conditions": ["VIX>25", "gap_up>3%"],
+            "upcoming_events": ["Earnings 2026-08-27"],
+        },
+    }
+    text = templates.render_alert(_alert(AlertType.NEW_STRONG_SIGNAL, payload=payload))
+
+    assert "CUÁNDO" in text
+    # `market_open` is MarkdownV2-escaped (underscore → \_), so match the stem.
+    assert "market" in text
+    assert "NO COMPRAR SI" in text
+    assert "STOP LOSS" in text
+    assert "EVENTOS" in text
+    assert "Earnings 2026" in text
+
+
+def test_new_strong_omits_timing_block_when_absent() -> None:
+    """No timing_plan in payload → no CUÁNDO block (HOLD/SELL or AI disabled)."""
+    payload = {"action": "BUY", "total_score": 1.0, "top_3_pillars": []}
+    text = templates.render_alert(_alert(AlertType.NEW_STRONG_SIGNAL, payload=payload))
+    assert "CUÁNDO" not in text

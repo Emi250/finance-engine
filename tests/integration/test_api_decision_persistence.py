@@ -173,6 +173,17 @@ def _make_google_trends_stub() -> MagicMock:
     return stub
 
 
+def _make_sec_edgar_stub() -> MagicMock:
+    """No SEC network in tests — return an empty (mapped, no filings) result."""
+    from src.sources.sec_edgar import Sec13DResult
+
+    stub = MagicMock()
+    stub.fetch_recent_13d_13g = AsyncMock(
+        return_value=Sec13DResult(ticker="MSFT", cik="0000789019", filings=[])
+    )
+    return stub
+
+
 @pytest_asyncio.fixture
 async def client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
     """ASGI test client wired to the in-memory DB session.
@@ -185,6 +196,7 @@ async def client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
     fred = _make_fred_stub()
     insider = _make_openinsider_stub()
     trends = _make_google_trends_stub()
+    sec_edgar = _make_sec_edgar_stub()
 
     async def _override_session() -> AsyncIterator[AsyncSession]:
         yield db_session
@@ -194,6 +206,7 @@ async def client(db_session: AsyncSession) -> AsyncIterator[AsyncClient]:
     app.dependency_overrides[dependencies.get_fred_source] = lambda: fred
     app.dependency_overrides[dependencies.get_openinsider_source] = lambda: insider
     app.dependency_overrides[dependencies.get_google_trends_source] = lambda: trends
+    app.dependency_overrides[dependencies.get_sec_edgar_source] = lambda: sec_edgar
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:

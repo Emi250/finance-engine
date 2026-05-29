@@ -11,8 +11,9 @@ Unit conversions handled here (per SPEC §5 / `layer1_macro` thresholds):
 - FRED NFCI      : unitless index, passed through
 - yfinance ^VIX  : latest close, points
 - yfinance DXY   : `(close / sma200 - 1) * 100`, pct vs SMA200
-- ism_pmi        : not wired yet (FMP source pending) — left None, weight
-                   re-normalizes per `compute_layer1` contract
+- ism_pmi        : manual monthly entry via `settings.ism_pmi_manual`
+                   (ISM_PMI_MANUAL env). Not on FRED/FMP. When unset → None
+                   and `compute_layer1` re-normalizes the surviving signals.
 
 `fetch_layer1_raw_values` is what the route / job calls. It runs FRED + yfinance
 in parallel via `asyncio.gather`. Per-source failures degrade gracefully: the
@@ -28,6 +29,7 @@ from typing import Any, cast
 
 import structlog
 
+from src.config import settings
 from src.scoring.base import LayerScore
 from src.scoring.layer1_macro import compute_layer1
 from src.sources.fred import FredSeries, FredSource
@@ -95,8 +97,10 @@ async def fetch_layer1_raw_values(
         "nfci": _fred_index(nfci) if isinstance(nfci, FredSeries) else None,
         "vix": _vix_value(vix) if isinstance(vix, PriceHistory) else None,
         "dxy_trend": _dxy_trend(dxy) if isinstance(dxy, PriceHistory) else None,
-        # ism_pmi: FMP source pending (SPEC §15 sprint 2 / 3). Treated as missing.
-        "ism_pmi": None,
+        # ism_pmi: not on FRED (discontinued) nor FMP's current API, so it's a
+        # manual monthly entry via ISM_PMI_MANUAL. When unset (None),
+        # `compute_layer1` renormalizes the surviving signals.
+        "ism_pmi": settings.ism_pmi_manual,
     }
 
     for name, res in zip(

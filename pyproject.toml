@@ -52,6 +52,7 @@ dependencies = [
 
     # Misc
     "python-dotenv>=1.0",
+    "filelock>=3.16",
 ]
 
 [project.optional-dependencies]

@@ -89,3 +89,16 @@ Special handling:
 - yfinance no expone analyst counts → eps_revisions filter usa "% cambio en mean EPS estimate" como proxy. Migrar a FMP/TipRanks cuando esté disponible para conteo real de revisions up/down.
 - Filtros weekly_downtrend usan SMA en timeframe semanal (SMA50_weekly = 50 semanas, no 50 días). Esto es intencional y refleja el spec.
 - Filtros de volumen SIEMPRE en dollar volume (close × shares), nunca shares puras. High-priced stocks fallarían incorrectamente si se mide en shares.
+
+## Estado del scoring por señal (qué falta vs SPEC §6/§7/§9)
+
+- **Timing Advisor (SPEC §9 Mode 2)**: implementado y wireado. `generate_timing_plan` (en `src/ai/decision_advisor.py`) se **inyecta** en `compute_decision(timing_advisor=...)` — el engine sigue determinista/LLM-free; el LLM vive en la capa AI. Gated tras el flag `synthesis` (route) / `with_synthesis` (job) para no gastar Gemini en el dashboard. El plan se persiste (antes de `persist_decision`) y se renderiza en la alerta NEW_STRONG_SIGNAL (bloque "📅 CUÁNDO").
+- **smart_money.13d_13g_filings**: implementado vía SEC EDGAR (`src/sources/sec_edgar.py`). CIK resuelto con `company_tickers.json` (no hardcodear CIKs). Requiere `SEC_EDGAR_USER_AGENT` real (con email) antes de pegarle a la API en vivo, o devuelve 403.
+
+### Stubs explícitos pendientes (bloqueados por fuente externa — contribuyen score=0, sin renormalizar)
+
+- **smart_money.13f_top_funds_delta** (peso 0.35): necesita WhaleWisdom o parseo de 13F-HR info tables (XML) + mapa CUSIP→ticker. Decisión consciente: stub hasta tener provider pago o mapa CUSIP curado del watchlist.
+- **smart_money.congressional_buys** (peso 0.10): necesita scraping de CapitolTrades (HTML frágil) o disclosures House/Senate. Stub hasta priorizarlo.
+- **analyst_filtered** (pilar completo, peso 0.15 en L2): necesita FMP analyst_estimates con analyst-id + 12-18 meses de accuracy tracking forward. Stub hasta arrancar calibración (Sprint 7).
+- **sentiment_contrarian.social_sentiment_zscore** (peso 0.0): necesita Reddit/X. Stub post-MVP.
+- **Layer 3** `volume_profile`, `options_skew`, `realized_vol_regime`: parcial (solo RSI + S/R scorean hoy).

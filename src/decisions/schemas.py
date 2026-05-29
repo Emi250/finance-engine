@@ -48,6 +48,7 @@ class DecisionSnapshotOut(BaseModel):
     raw_signals: dict[str, Any] = Field(default_factory=dict)
     portfolio_snapshot: dict[str, Any] = Field(default_factory=dict)
     reasoning_md: str | None = None
+    timing_plan: dict[str, Any] | None = None
     app_version: str | None = None
 
 
