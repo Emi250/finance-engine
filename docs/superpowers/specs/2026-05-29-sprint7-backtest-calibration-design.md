@@ -58,7 +58,9 @@ Pass 1 (ingest, slow, 1x)       Pass 2 (replay, fast, iterable)    Pass 3 (evalu
 └──────────────────────┘        └──────────────────────┘           └──────────────────────┘
 ```
 
-**Key invariant:** Pass 2 reuses `src.scoring.decision_engine.compute_decision()` unchanged. The backtest reconstructs a `DecisionInput` from the snapshot and the engine cannot tell it is in backtest mode. This guarantees that what we calibrate IS what runs in production.
+**Key invariant:** Pass 2 reuses `src.scoring.decision_engine.compute_decision()` with no behavioral change in the default path. The backtest reconstructs a `DecisionInput` from the snapshot and the engine cannot tell it is in backtest mode. This guarantees that what we calibrate IS what runs in production.
+
+**Weight injection (small additive change to the engine):** today the layer / pillar weights live as module-level constants in `src/scoring/decision_engine.py` (SPEC §8) and `src/scoring/layer{1,2,3}_*.py`. To allow Pass 2 to iterate over weight configurations without re-ingesting Pass 1, we add an optional `weights_override: WeightsConfig | None = None` keyword argument to `compute_decision()` (and matching kwargs down to layer aggregators). When `None`, behavior is identical to today. When provided, overrides flow through aggregation. This is the only allowed change to the production engine in Sprint 7, and it is gated by tests asserting that `weights_override=None` produces byte-identical output to the current implementation.
 
 ### 3.3 Cadence and universe
 
@@ -112,7 +114,7 @@ Four new Alembic-managed tables, all keyed by `run_id` to isolate runs.
 | cadence | TEXT | `weekly` \| `monthly` |
 | universe | JSONB | List of tickers used |
 | weights_version | TEXT | Hash of weights config used |
-| engine_version | TEXT | `src.decisions.version.ENGINE_VERSION` at run time |
+| engine_version | TEXT | Output of `src.decisions.version.get_app_version()` at run time |
 | status | TEXT | `running` \| `completed` \| `failed` |
 | notes | TEXT NULL | |
 
@@ -170,7 +172,7 @@ Production decisions live in DB; production outcomes live in JSONL (deliberate s
 
 ### 5.6 Engine drift protection
 
-On run start, the CLI compares `ENGINE_VERSION` against the version stored in any prior `backtest_runs` row referenced for comparison. If different, the CLI requires `--accept-engine-drift` to avoid silent cross-engine calibration comparisons.
+On run start, the CLI compares `get_app_version()` against the `engine_version` stored in any prior `backtest_runs` row referenced for comparison. If different, the CLI requires `--accept-engine-drift` to avoid silent cross-engine calibration comparisons.
 
 ### 5.7 Report storage
 
@@ -249,7 +251,7 @@ python scripts/backtest.py ingest \
 # Pass 2: replay decisions over existing snapshots (fast, iterable)
 python scripts/backtest.py replay \
     --run-id <uuid> \
-    --weights-config configs/weights_default.yaml   # optional, defaults to current
+    --weights-override path/to/weights.yaml   # optional; defaults to live weights from src/scoring/
 
 # Pass 3: evaluate outcomes (needs forward prices, idempotent)
 python scripts/backtest.py evaluate --run-id <uuid>
