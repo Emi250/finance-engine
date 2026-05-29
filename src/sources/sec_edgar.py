@@ -181,6 +181,41 @@ class SecEdgarSource(AbstractSource):
                 out.append(Sec13DFiling(form=form, filing_date=filed, accession=accession))
         return out
 
+    # TODO(sprint7): real HTTP/parsing impl before baseline run
+    async def fetch_form4_filings(
+        self,
+        ticker: str,
+        *,
+        start: date,
+        end: date,
+    ) -> list[dict[str, Any]]:
+        """PIT-mode Form 4 (insider transaction) filings fetch.
+
+        Resolves ticker→CIK, hits `submissions/CIK{cik}.json`, filters
+        `form == "4"` and `acceptedDate in [start, end]`. Returns
+        `{acceptedDate, transactionType, shares, ...}` dicts. The
+        `SecEdgarPIT` wrapper further clips to `<= horizon.cutoff`.
+        """
+        raise NotImplementedError("PIT-mode source method — implement before Phase 11 baseline run")
+
+    # TODO(sprint7): real HTTP/parsing impl before baseline run
+    async def fetch_13d_13g_filings(
+        self,
+        ticker: str,
+        *,
+        start: date,
+        end: date,
+    ) -> list[dict[str, Any]]:
+        """PIT-mode SC 13D/13G filings fetch with explicit date window.
+
+        Today the live path is `fetch_recent_13d_13g(ticker, lookback_days=...)`
+        which uses "now" as the cutoff. This PIT variant takes an explicit
+        `[start, end]` window so the backtest snapshot builder can replay
+        a historical date. Returns dicts shaped like
+        `{acceptedDate, form, accession, ...}`.
+        """
+        raise NotImplementedError("PIT-mode source method — implement before Phase 11 baseline run")
+
 
 __all__ = [
     "DEFAULT_LOOKBACK_DAYS",
