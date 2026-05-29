@@ -201,6 +201,26 @@ class FredSource(AbstractSource):
             series = await self.fetch_dgs10(client, cache=cache)
         return series.latest_value
 
+    # TODO(sprint7): real HTTP/parsing impl before baseline run
+    async def fetch_observations_alfred(
+        self,
+        *,
+        series_id: str,
+        realtime_end: date,
+    ) -> list[dict[str, Any]]:
+        """PIT-mode FRED ALFRED observation fetch.
+
+        ALFRED (https://alfred.stlouisfed.org/) is FRED's archival service:
+        each observation carries a `realtime_start` / `realtime_end` so we
+        can query the series *as it was known on* a historical date — no
+        revision look-ahead. The PIT wrapper (`FredPIT`) calls this and
+        clips to `realtime_start <= horizon.cutoff`.
+
+        Returns a list of `{date, value, realtime_start, realtime_end}`
+        dicts ordered by `realtime_start` ascending.
+        """
+        raise NotImplementedError("PIT-mode source method — implement before Phase 11 baseline run")
+
     async def fetch_all_fred_layer1(
         self,
         client: httpx.AsyncClient,

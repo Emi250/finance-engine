@@ -343,6 +343,28 @@ class YFinanceSource(AbstractSource):
             )
         return rows
 
+    # TODO(sprint7): real HTTP/parsing impl before baseline run
+    async def fetch_ohlcv(
+        self,
+        ticker: str,
+        *,
+        start: date,
+        end: date,
+    ) -> Any:
+        """PIT-mode daily OHLCV fetch returning a `polars.DataFrame`.
+
+        Today production uses `fetch_history(ticker, period=...)` which
+        returns a `PriceHistory` Pydantic model relative to "now". This
+        variant takes an explicit `[start, end]` window and returns a
+        `polars.DataFrame` with columns
+        `date, open, high, low, close, volume` so the backtest pipeline
+        (Polars-first) can consume it without conversion.
+
+        Wrapper (`YFinancePIT`) clips returned rows to `<= horizon.cutoff`
+        defensively even though yfinance shouldn't return future bars.
+        """
+        raise NotImplementedError("PIT-mode source method — implement before Phase 11 baseline run")
+
     # ===== Options =====
 
     async def fetch_option_expirations(self, ticker: str, *, cache: bool = True) -> list[date]:
