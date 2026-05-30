@@ -97,3 +97,48 @@ def test_is_retryable_recognizes_pytrends_errors() -> None:
     assert source._is_retryable(ResponseError("rate limit")) is True
     assert source._is_retryable(requests.exceptions.ConnectionError("net")) is True
     assert source._is_retryable(ValueError("totally unrelated")) is False
+
+
+# ===== PIT overload: keyword + [start, end] =====
+
+
+@pytest.mark.asyncio
+async def test_fetch_interest_pit_overload_builds_isoformat_timeframe(
+    tmp_path, monkeypatch
+) -> None:
+    """PIT call (keyword/start/end) maps to pytrends `timeframe="YYYY-MM-DD YYYY-MM-DD"`."""
+    from datetime import date
+
+    monkeypatch.setattr("src.config.settings.cache_dir", str(tmp_path))
+    source = GoogleTrendsSource()
+
+    captured: dict[str, str] = {}
+
+    def fake(keyword: str, timeframe: str) -> list[float]:
+        captured["keyword"] = keyword
+        captured["timeframe"] = timeframe
+        return [10.0, 20.0]
+
+    with patch.object(GoogleTrendsSource, "_raw_interest_over_time", side_effect=fake):
+        series = await source.fetch_interest_over_time(
+            keyword="MSFT",
+            start=date(2023, 10, 10),
+            end=date(2024, 1, 7),
+            cache=False,
+        )
+
+    # `keyword` is forwarded verbatim — no "<TICKER> stock" decoration.
+    assert captured["keyword"] == "MSFT"
+    # Timeframe must use exact ISO dates so pytrends never pulls the in-progress week.
+    assert captured["timeframe"] == "2023-10-10 2024-01-07"
+    assert isinstance(series, TrendSeries)
+    assert series.ticker == "MSFT"
+    assert series.keyword == "MSFT"
+    assert series.weekly_values == [10.0, 20.0]
+
+
+@pytest.mark.asyncio
+async def test_fetch_interest_requires_ticker_or_keyword() -> None:
+    source = GoogleTrendsSource()
+    with pytest.raises(TypeError, match="ticker.*keyword"):
+        await source.fetch_interest_over_time()

@@ -5,7 +5,7 @@ the past survives. This is the anti-look-ahead contract.
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import AsyncMock
 
 import polars as pl
@@ -20,6 +20,7 @@ from src.backtest.pit_sources import (
     SecEdgarPIT,
     YFinancePIT,
 )
+from src.sources.google_trends import TrendSeries
 
 # ===== FRED =====
 
@@ -178,14 +179,20 @@ async def test_cboe_pit_clips_future_rows() -> None:
 @pytest.mark.asyncio
 async def test_gtrends_pit_uses_closed_timeframe() -> None:
     inner = AsyncMock()
-    inner.fetch_interest_over_time.return_value = {
-        "timeline": [{"date": date(2024, 1, 5), "value": 42}]
-    }
-    pit = GoogleTrendsPIT(inner=inner, horizon=PITHorizon(as_of_date=date(2024, 1, 8)))
+    inner.fetch_interest_over_time.return_value = TrendSeries(
+        ticker="MSFT", keyword="MSFT", weekly_values=[42.0]
+    )
+    horizon = PITHorizon(as_of_date=date(2024, 1, 8))
+    pit = GoogleTrendsPIT(inner=inner, horizon=horizon)
 
-    await pit.fetch_interest_pit(keyword="MSFT", lookback_days=90)
+    result = await pit.fetch_interest_pit(keyword="MSFT", lookback_days=90)
 
-    # Asserts the call passed a timeframe ending at cutoff (as_of - 1 day).
+    # The wrapper must clamp both ends of the pytrends window — start at
+    # `cutoff - lookback_days`, end at `cutoff` — so pytrends never sees the
+    # in-progress week (M1).
     _args, kwargs = inner.fetch_interest_over_time.call_args
-    assert kwargs["end"] == date(2024, 1, 7)
     assert kwargs["keyword"] == "MSFT"
+    assert kwargs["end"] == date(2024, 1, 7)  # as_of - 1
+    assert kwargs["start"] == date(2024, 1, 7) - timedelta(days=90)
+    assert isinstance(result, TrendSeries)
+    assert result.weekly_values == [42.0]

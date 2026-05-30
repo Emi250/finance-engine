@@ -21,6 +21,7 @@ from typing import Any, Protocol
 import polars as pl
 
 from src.backtest.models import DataQualityStatus
+from src.sources.google_trends import TrendSeries
 
 
 @dataclass(frozen=True)
@@ -198,9 +199,9 @@ class GoogleTrendsPIT:
         self._inner = inner
         self.horizon = horizon
 
-    async def fetch_interest_pit(self, keyword: str, lookback_days: int) -> dict[str, Any]:
+    async def fetch_interest_pit(self, keyword: str, lookback_days: int) -> TrendSeries:
         start = self.horizon.cutoff - timedelta(days=lookback_days)
-        result: dict[str, Any] = await self._inner.fetch_interest_over_time(
+        result: TrendSeries = await self._inner.fetch_interest_over_time(
             keyword=keyword, start=start, end=self.horizon.cutoff
         )
         return result

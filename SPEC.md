@@ -838,12 +838,18 @@ Esto alimenta:
 **Pendiente (movido a Sprint 8): baseline real.** Las 6 PIT-source methods quedaron como `NotImplementedError` (FRED ALFRED, SEC EDGAR Form 4 históricos, FMP earnings calendar histórico, CBOE put/call CSV, yfinance OHLCV con `[start, end]`, Google Trends con `[start, end]`). `docs/backtest/baseline-YYYY-MM-DD.md` aún no se generó — bloqueado por estas integraciones + run de varias horas con rate limits.
 
 ### Sprint 8 — Baseline real & Sprint-7 follow-ups (días 26-29)
-- [ ] Implementar las 6 PIT source endpoints listadas arriba (con rate-limiting + cache agresivo)
+- [x] Implementar las 6 PIT source endpoints listadas arriba (con rate-limiting + cache agresivo)
+  - FRED ALFRED: `fetch_observations_alfred(series_id, realtime_end)` con `realtime_start=1776-07-04` (toda la timeline de vintages, server-side filter)
+  - yfinance OHLCV: `fetch_ohlcv(ticker, start, end)` → `polars.DataFrame` (end inclusivo, schema tipado para empty)
+  - SEC EDGAR Form 4: `fetch_form4_filings(ticker, start, end)` con CIK lookup + `acceptanceDateTime` como ancla PIT (fallback a `filingDate` si falta)
+  - SEC EDGAR 13D/13G: `fetch_13d_13g_filings(ticker, start, end)` (mismo backbone, filtra `TRACKED_FORMS`)
+  - FMP earnings: `fetch_earning_calendar(ticker, start, end)` contra `/v3/historical/earning_calendar/{symbol}` (paid tier; guard `ValueError` cuando falta key)
+  - CBOE put/call: `fetch_putcall_daily(start, end)` parsea CSV de `EQUITY_pc.csv` con variantes de header (`DATE`/`Date`, `RATIO`/`P/C Ratio`)
 - [ ] Extender `build_snapshot` con fundamentals L2 (company_info, short_interest, valuation, quarterly_revenue, eps_trend, sector) + parser bridges en `_ReplaySources` para que pillars L2 dejen de degradar a neutral
 - [ ] Resolver follow-ups del final review:
   - I4: `replay --weights-override` silencioso en segundo run (forzar `--force` o run-child)
-  - M1: GoogleTrends anti-look-ahead test débil (solo verifica `end=` kwarg)
-  - M2: `GoogleTrendsSource.fetch_interest_over_time` necesita overload `[start, end]` para que el wrapper PIT no tire `TypeError` en vivo
+  - [x] M1: GoogleTrends anti-look-ahead test ahora verifica `start` y `end` exactos (no solo `end=` kwarg)
+  - [x] M2: `GoogleTrendsSource.fetch_interest_over_time` ahora acepta `keyword` / `start` / `end` (mapea a `timeframe="YYYY-MM-DD YYYY-MM-DD"`); el wrapper `GoogleTrendsPIT.fetch_interest_pit` retorna `TrendSeries` (era `dict[str, Any]`)
   - M3: agregar `UniqueConstraint` en `backtest_outcomes(decision_id, window_days)` y `backtest_decisions(snapshot_id, run_id)`
   - M4: guard `entry_price <= 0` en `compute_outcome`
   - M5: Top/Bottom signals en report.md se solapan cuando hay <6 signals

@@ -181,7 +181,6 @@ class SecEdgarSource(AbstractSource):
                 out.append(Sec13DFiling(form=form, filing_date=filed, accession=accession))
         return out
 
-    # TODO(sprint7): real HTTP/parsing impl before baseline run
     async def fetch_form4_filings(
         self,
         ticker: str,
@@ -193,12 +192,18 @@ class SecEdgarSource(AbstractSource):
 
         Resolves ticker→CIK, hits `submissions/CIK{cik}.json`, filters
         `form == "4"` and `acceptedDate in [start, end]`. Returns
-        `{acceptedDate, transactionType, shares, ...}` dicts. The
-        `SecEdgarPIT` wrapper further clips to `<= horizon.cutoff`.
-        """
-        raise NotImplementedError("PIT-mode source method — implement before Phase 11 baseline run")
+        `{acceptedDate, form, accession, filingDate, primaryDocument}`
+        dicts — submission-level metadata only. Parsing the Form 4 XML
+        body for `transactionType` / `shares` is out of scope here; the
+        replay-side rehydration owns that step when it becomes
+        load-bearing. The `SecEdgarPIT` wrapper further clips defensively
+        to `<= horizon.cutoff`.
 
-    # TODO(sprint7): real HTTP/parsing impl before baseline run
+        An unmapped ticker yields `[]` (the scorer treats it as a neutral,
+        pending signal — same contract as `fetch_recent_13d_13g`).
+        """
+        return await self._fetch_filings_pit(ticker, target_forms={"4"}, start=start, end=end)
+
     async def fetch_13d_13g_filings(
         self,
         ticker: str,
@@ -208,13 +213,95 @@ class SecEdgarSource(AbstractSource):
     ) -> list[dict[str, Any]]:
         """PIT-mode SC 13D/13G filings fetch with explicit date window.
 
-        Today the live path is `fetch_recent_13d_13g(ticker, lookback_days=...)`
-        which uses "now" as the cutoff. This PIT variant takes an explicit
+        Production path `fetch_recent_13d_13g(ticker, lookback_days=...)`
+        uses "now" as the cutoff. This PIT variant takes an explicit
         `[start, end]` window so the backtest snapshot builder can replay
         a historical date. Returns dicts shaped like
-        `{acceptedDate, form, accession, ...}`.
+        `{acceptedDate, form, accession, filingDate, primaryDocument}`.
         """
-        raise NotImplementedError("PIT-mode source method — implement before Phase 11 baseline run")
+        return await self._fetch_filings_pit(
+            ticker, target_forms=set(TRACKED_FORMS), start=start, end=end
+        )
+
+    async def _fetch_filings_pit(
+        self,
+        ticker: str,
+        *,
+        target_forms: set[str],
+        start: date,
+        end: date,
+    ) -> list[dict[str, Any]]:
+        """Shared backbone for Form 4 / 13D/13G PIT fetches.
+
+        SEC's submissions JSON exposes a `filings.recent` block as parallel
+        column-oriented arrays. We use `acceptanceDateTime` (date portion)
+        as the PIT anchor rather than `filingDate` because acceptance is
+        when the filing actually becomes publicly visible. The wrapper
+        still clips on `acceptedDate` defensively.
+        """
+        normalized = ticker.upper()
+        async with self.client() as client:
+            cik = await self.fetch_cik_for_ticker(client, normalized)
+            if cik is None:
+                self.logger.info("sec_edgar_pit_ticker_unmapped", ticker=normalized)
+                return []
+            raw = await self.fetch_json(client, f"submissions/CIK{cik}.json")
+
+        return self._parse_filings_pit(raw, target_forms=target_forms, start=start, end=end)
+
+    @staticmethod
+    def _parse_filings_pit(
+        raw: dict[str, Any],
+        *,
+        target_forms: set[str],
+        start: date,
+        end: date,
+    ) -> list[dict[str, Any]]:
+        recent = (raw.get("filings") or {}).get("recent") or {}
+        forms = recent.get("form") or []
+        filing_dates = recent.get("filingDate") or []
+        acceptances = recent.get("acceptanceDateTime") or []
+        accessions = recent.get("accessionNumber") or []
+        primary_docs = recent.get("primaryDocument") or []
+
+        out: list[dict[str, Any]] = []
+        for form, filing_date_str, accepted_str, accession, primary in zip(
+            forms, filing_dates, acceptances, accessions, primary_docs, strict=False
+        ):
+            if form not in target_forms:
+                continue
+            accepted_date = _parse_acceptance_date(accepted_str) or _safe_iso_date(filing_date_str)
+            if accepted_date is None or not (start <= accepted_date <= end):
+                continue
+            out.append(
+                {
+                    "acceptedDate": accepted_date,
+                    "form": form,
+                    "accession": accession,
+                    "filingDate": _safe_iso_date(filing_date_str),
+                    "primaryDocument": primary,
+                }
+            )
+        return out
+
+
+def _parse_acceptance_date(value: Any) -> date | None:
+    """`acceptanceDateTime` arrives as `"YYYY-MM-DDTHH:MM:SS.sssZ"` — keep the date."""
+    if not isinstance(value, str) or len(value) < 10:
+        return None
+    try:
+        return date.fromisoformat(value[:10])
+    except ValueError:
+        return None
+
+
+def _safe_iso_date(value: Any) -> date | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
 
 
 __all__ = [

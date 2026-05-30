@@ -199,3 +199,71 @@ async def test_fetch_all_fred_layer1_returns_three_series_in_parallel(
     assert set(results.keys()) == {"yield_curve_2s10s", "hy_spreads", "nfci"}
     for series in results.values():
         assert isinstance(series, FredSeries)
+
+
+# ===== ALFRED (PIT) =====
+
+
+@respx.mock
+async def test_fetch_observations_alfred_sends_realtime_window(fred: FredSource) -> None:
+    route = respx.get(FRED_URL).mock(return_value=httpx.Response(200, json={"observations": []}))
+    await fred.fetch_observations_alfred(series_id="DGS10", realtime_end=date(2024, 1, 7))
+
+    params = route.calls[0].request.url.params
+    assert params["series_id"] == "DGS10"
+    assert params["realtime_start"] == "1776-07-04"
+    assert params["realtime_end"] == "2024-01-07"
+    assert params["api_key"] == "test-key"
+    assert params["file_type"] == "json"
+    assert params["sort_order"] == "asc"
+
+
+@respx.mock
+async def test_fetch_observations_alfred_parses_vintage_rows(fred: FredSource) -> None:
+    respx.get(FRED_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "observations": [
+                    {
+                        "date": "2023-12-01",
+                        "value": "4.10",
+                        "realtime_start": "2023-12-05",
+                        "realtime_end": "2024-01-04",
+                    },
+                    {
+                        "date": "2023-12-01",
+                        "value": "4.12",
+                        "realtime_start": "2024-01-05",
+                        "realtime_end": "9999-12-31",
+                    },
+                    {
+                        "date": "2023-12-25",
+                        "value": ".",
+                        "realtime_start": "2023-12-29",
+                        "realtime_end": "9999-12-31",
+                    },
+                ]
+            },
+        )
+    )
+    rows = await fred.fetch_observations_alfred(series_id="DGS10", realtime_end=date(2024, 1, 7))
+
+    assert len(rows) == 3
+    # First two rows are revisions of the same observation date.
+    assert rows[0]["date"] == date(2023, 12, 1)
+    assert rows[0]["value"] == 4.10
+    assert rows[0]["realtime_start"] == date(2023, 12, 5)
+    assert rows[0]["realtime_end"] == date(2024, 1, 4)
+    assert rows[1]["realtime_start"] == date(2024, 1, 5)
+    assert rows[1]["value"] == 4.12
+    # FRED's "." sentinel maps to None.
+    assert rows[2]["value"] is None
+    assert rows[2]["date"] == date(2023, 12, 25)
+
+
+@respx.mock
+async def test_fetch_observations_alfred_returns_empty_when_no_rows(fred: FredSource) -> None:
+    respx.get(FRED_URL).mock(return_value=httpx.Response(200, json={"observations": []}))
+    rows = await fred.fetch_observations_alfred(series_id="NFCI", realtime_end=date(2024, 1, 7))
+    assert rows == []

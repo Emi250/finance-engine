@@ -26,6 +26,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
+import polars as pl
 import requests
 import yfinance as yf
 from pydantic import BaseModel
@@ -343,27 +344,82 @@ class YFinanceSource(AbstractSource):
             )
         return rows
 
-    # TODO(sprint7): real HTTP/parsing impl before baseline run
     async def fetch_ohlcv(
         self,
         ticker: str,
         *,
         start: date,
         end: date,
-    ) -> Any:
+    ) -> pl.DataFrame:
         """PIT-mode daily OHLCV fetch returning a `polars.DataFrame`.
 
-        Today production uses `fetch_history(ticker, period=...)` which
-        returns a `PriceHistory` Pydantic model relative to "now". This
-        variant takes an explicit `[start, end]` window and returns a
-        `polars.DataFrame` with columns
+        Production uses `fetch_history(ticker, period=...)` which returns
+        a `PriceHistory` Pydantic model relative to "now". This variant
+        takes an explicit `[start, end]` window (both inclusive) and
+        returns a `polars.DataFrame` with columns
         `date, open, high, low, close, volume` so the backtest pipeline
-        (Polars-first) can consume it without conversion.
+        (Polars-first) consumes it without conversion.
 
-        Wrapper (`YFinancePIT`) clips returned rows to `<= horizon.cutoff`
-        defensively even though yfinance shouldn't return future bars.
+        yfinance's `Ticker.history(start, end)` is end-exclusive, so we
+        add one day before the call and then filter `date <= end` to
+        present an inclusive contract upstream. The wrapper
+        (`YFinancePIT`) re-clips defensively even though Yahoo shouldn't
+        return future bars for a past `end`.
         """
-        raise NotImplementedError("PIT-mode source method — implement before Phase 11 baseline run")
+        key = self._cache_key(
+            "ohlcv_pit",
+            {"t": ticker, "s": start.isoformat(), "e": end.isoformat()},
+        )
+        raw = await self._run_blocking(
+            f"ohlcv_pit({ticker},{start},{end})",
+            key,
+            None,  # EOD history is immutable — no TTL needed
+            self._raw_ohlcv_pit,
+            ticker,
+            start,
+            end,
+        )
+        schema = {
+            "date": pl.Date,
+            "open": pl.Float64,
+            "high": pl.Float64,
+            "low": pl.Float64,
+            "close": pl.Float64,
+            "volume": pl.Int64,
+        }
+        if not raw:
+            return pl.DataFrame(schema=schema)
+        df = pl.DataFrame(raw, schema=schema)
+        return df.filter(pl.col("date") <= end)
+
+    @staticmethod
+    def _raw_ohlcv_pit(ticker: str, start: date, end: date) -> list[dict[str, Any]]:
+        # yfinance treats `end` as exclusive — add 1 day so callers' inclusive
+        # `end` actually surfaces. The post-fetch filter trims back to <= end.
+        df = yf.Ticker(ticker).history(
+            start=start.isoformat(),
+            end=(end + timedelta(days=1)).isoformat(),
+            interval="1d",
+            auto_adjust=False,
+        )
+        if df is None or df.empty:
+            return []
+        df = df.reset_index()
+        date_col = "Date" if "Date" in df.columns else "Datetime"
+        rows: list[dict[str, Any]] = []
+        for r in df.to_dict("records"):
+            d = r[date_col]
+            rows.append(
+                {
+                    "date": d.date() if hasattr(d, "date") else d,
+                    "open": float(r["Open"]),
+                    "high": float(r["High"]),
+                    "low": float(r["Low"]),
+                    "close": float(r["Close"]),
+                    "volume": int(r["Volume"]) if not math.isnan(r["Volume"]) else 0,
+                }
+            )
+        return rows
 
     # ===== Options =====
 

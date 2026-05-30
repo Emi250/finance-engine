@@ -26,6 +26,7 @@ Design notes:
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from typing import Any
 
 import requests
@@ -101,24 +102,51 @@ class GoogleTrendsSource(AbstractSource):
 
     async def fetch_interest_over_time(
         self,
-        ticker: str,
+        ticker: str | None = None,
         *,
+        keyword: str | None = None,
         keyword_suffix: str = "stock",
         window: str = "today 12-m",
+        start: date | None = None,
+        end: date | None = None,
         cache: bool = True,
     ) -> TrendSeries:
-        """Fetch weekly search interest for `"<ticker> <keyword_suffix>"`.
+        """Fetch weekly search interest.
 
-        Returns a `TrendSeries` (ordered oldest → newest). Empty series is a
-        valid outcome — Google sometimes returns no data for niche tickers.
-        Network / parsing failures propagate as `SourceError` after the retry
-        budget is exhausted; callers (sentiment_contrarian pillar) catch it.
+        Two calling conventions:
+
+        - **Live** (`ticker="MSFT"`): builds keyword as `"<TICKER> stock"`
+          and uses `window` (default `today 12-m`).
+        - **PIT** (`keyword="MSFT", start=..., end=...`): uses `keyword`
+          verbatim and builds the pytrends `timeframe` from
+          `f"{start.isoformat()} {end.isoformat()}"`. Used by the backtest
+          PIT wrapper to query Trends as of a historical date without
+          pulling the in-progress week.
+
+        Returns a `TrendSeries` (ordered oldest → newest). Empty series is
+        a valid outcome — Google sometimes returns no data for niche
+        tickers. Network / parsing failures propagate as `SourceError`
+        after the retry budget is exhausted; callers catch it.
         """
-        normalized = ticker.upper()
-        keyword = f"{normalized} {keyword_suffix}".strip()
+        if ticker is None and keyword is None:
+            raise TypeError("fetch_interest_over_time requires either `ticker` or `keyword`")
+
+        if keyword is not None:
+            kw = keyword
+            normalized = (ticker or keyword).upper()
+        else:
+            assert ticker is not None  # narrowed by guard above
+            normalized = ticker.upper()
+            kw = f"{normalized} {keyword_suffix}".strip()
+
+        timeframe = (
+            f"{start.isoformat()} {end.isoformat()}"
+            if start is not None and end is not None
+            else window
+        )
 
         cache_key = (
-            self._cache_key("interest_over_time", {"k": keyword, "w": window}) if cache else None
+            self._cache_key("interest_over_time", {"k": kw, "w": timeframe}) if cache else None
         )
         if cache_key is not None:
             cached = self.cache_get(cache_key)
@@ -126,28 +154,20 @@ class GoogleTrendsSource(AbstractSource):
                 self.logger.debug("source_cache_hit", op="interest_over_time", ticker=normalized)
                 return TrendSeries(
                     ticker=normalized,
-                    keyword=keyword,
+                    keyword=kw,
                     weekly_values=[float(v) for v in cached],
                 )
 
         await self._limiter.acquire()
 
         async def _op() -> list[float]:
-            return await asyncio.to_thread(self._raw_interest_over_time, keyword, window)
+            return await asyncio.to_thread(self._raw_interest_over_time, kw, timeframe)
 
-        values = await self.run_with_retry(_op, op_name=f"google_trends({keyword})")
+        values = await self.run_with_retry(_op, op_name=f"google_trends({kw})")
 
         if cache_key is not None:
             self.cache_set(cache_key, values)
-        return TrendSeries(ticker=normalized, keyword=keyword, weekly_values=values)
-
-    # TODO(sprint7): PIT-mode variant. The backtest PIT wrapper
-    # (`GoogleTrendsPIT`) calls `fetch_interest_over_time(keyword=..., start=...,
-    # end=...)`. Today's live method takes `(ticker, keyword_suffix, window)`
-    # with `window="today 12-m"`. Before the Phase 11 baseline run we need
-    # either an overload that accepts an explicit `[start, end]` window
-    # (mapping to pytrends `timeframe="YYYY-MM-DD YYYY-MM-DD"`) or a sibling
-    # `fetch_interest_pit` method the wrapper can target instead.
+        return TrendSeries(ticker=normalized, keyword=kw, weekly_values=values)
 
     @staticmethod
     def _raw_interest_over_time(keyword: str, window: str) -> list[float]:

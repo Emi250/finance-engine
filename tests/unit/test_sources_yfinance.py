@@ -94,6 +94,63 @@ async def test_fetch_history_uses_cache_on_second_call(yfin: YFinanceSource) -> 
     assert factory.call_count == 1  # 2nd call short-circuited by cache
 
 
+# ===== OHLCV PIT (Polars / [start, end]) =====
+
+
+async def test_fetch_ohlcv_pit_returns_polars_df(yfin: YFinanceSource) -> None:
+    mock_t = MagicMock()
+    mock_t.history.return_value = _ohlcv_df(
+        ["2024-01-02", "2024-01-03", "2024-01-04"], [100.0, 101.0, 102.0]
+    )
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        df = await yfin.fetch_ohlcv("MSFT", start=date(2024, 1, 1), end=date(2024, 1, 4))
+
+    # Polars contract: 6 columns, ordered, typed.
+    assert df.columns == ["date", "open", "high", "low", "close", "volume"]
+    assert df.height == 3
+    assert df["close"].to_list() == [100.0, 101.0, 102.0]
+    assert df["date"][0] == date(2024, 1, 2)
+
+
+async def test_fetch_ohlcv_pit_end_is_inclusive(yfin: YFinanceSource) -> None:
+    mock_t = MagicMock()
+    mock_t.history.return_value = _ohlcv_df(["2024-01-04", "2024-01-05"], [100.0, 101.0])
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        df = await yfin.fetch_ohlcv("MSFT", start=date(2024, 1, 1), end=date(2024, 1, 4))
+
+    # `end` is inclusive — row dated `end` survives.
+    assert df["date"].to_list() == [date(2024, 1, 4)]
+    # And we ask yfinance for end+1 (since their API is end-exclusive).
+    call_kwargs = mock_t.history.call_args.kwargs
+    assert call_kwargs["start"] == "2024-01-01"
+    assert call_kwargs["end"] == "2024-01-05"
+
+
+async def test_fetch_ohlcv_pit_clips_future_bars(yfin: YFinanceSource) -> None:
+    # If yfinance leaks a future bar past `end`, filter() must drop it.
+    mock_t = MagicMock()
+    mock_t.history.return_value = _ohlcv_df(
+        ["2024-01-02", "2024-01-09"],
+        [100.0, 200.0],  # 2nd row > end
+    )
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        df = await yfin.fetch_ohlcv("MSFT", start=date(2024, 1, 1), end=date(2024, 1, 7))
+
+    assert df.height == 1
+    assert df["date"][0] == date(2024, 1, 2)
+
+
+async def test_fetch_ohlcv_pit_empty_returns_typed_empty_df(yfin: YFinanceSource) -> None:
+    mock_t = MagicMock()
+    mock_t.history.return_value = pd.DataFrame()
+    with patch("src.sources.yfinance_src.yf.Ticker", return_value=mock_t):
+        df = await yfin.fetch_ohlcv("BOGUS", start=date(2024, 1, 1), end=date(2024, 1, 31))
+
+    assert df.height == 0
+    # Schema is still well-formed so downstream Polars ops don't blow up.
+    assert df.columns == ["date", "open", "high", "low", "close", "volume"]
+
+
 # ===== Options =====
 
 

@@ -7,7 +7,7 @@ subject company's `submissions` JSON).
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -133,3 +133,97 @@ async def test_malformed_filing_date_is_skipped(mocker: MockerFixture) -> None:
     )
     result = await source.fetch_recent_13d_13g("MSFT", as_of=NOW)
     assert {f.form for f in result.filings} == {FORM_13G}
+
+
+# ===== PIT: fetch_form4_filings / fetch_13d_13g_filings =====
+
+
+def _submissions_pit(
+    rows: list[tuple[str, str, str]],
+) -> dict[str, Any]:
+    """Build a richer submissions payload with `acceptanceDateTime` + `primaryDocument`.
+
+    Each row is `(form, filingDate, acceptanceDateTime)`.
+    """
+    return {
+        "filings": {
+            "recent": {
+                "form": [r[0] for r in rows],
+                "filingDate": [r[1] for r in rows],
+                "acceptanceDateTime": [r[2] for r in rows],
+                "accessionNumber": [f"acc-{i}" for i in range(len(rows))],
+                "primaryDocument": [f"doc-{i}.html" for i in range(len(rows))],
+            }
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_fetch_form4_filings_filters_form_and_acceptance_window(
+    mocker: MockerFixture,
+) -> None:
+    source = SecEdgarSource()
+    submissions = _submissions_pit(
+        [
+            ("4", "2024-01-05", "2024-01-05T16:30:00.000Z"),  # in window
+            ("4", "2024-01-15", "2024-01-15T09:00:00.000Z"),  # out (> end)
+            ("10-Q", "2024-01-04", "2024-01-04T08:00:00.000Z"),  # not Form 4
+            ("4", "2023-12-30", "2023-12-30T15:00:00.000Z"),  # out (< start)
+        ]
+    )
+    _patch_fetch_json(mocker, source, submissions)
+
+    rows = await source.fetch_form4_filings("MSFT", start=date(2024, 1, 1), end=date(2024, 1, 10))
+
+    assert len(rows) == 1
+    assert rows[0]["form"] == "4"
+    assert rows[0]["acceptedDate"] == date(2024, 1, 5)
+    assert rows[0]["accession"] == "acc-0"
+    assert rows[0]["primaryDocument"] == "doc-0.html"
+
+
+@pytest.mark.asyncio
+async def test_fetch_form4_filings_unmapped_ticker_returns_empty(
+    mocker: MockerFixture,
+) -> None:
+    source = SecEdgarSource()
+    _patch_fetch_json(mocker, source, _submissions_pit([]))
+    rows = await source.fetch_form4_filings("ZZZZ", start=date(2024, 1, 1), end=date(2024, 1, 10))
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_13d_13g_filings_includes_all_tracked_forms(
+    mocker: MockerFixture,
+) -> None:
+    source = SecEdgarSource()
+    submissions = _submissions_pit(
+        [
+            ("SC 13D", "2024-01-03", "2024-01-03T10:00:00.000Z"),
+            ("SC 13G", "2024-01-04", "2024-01-04T10:00:00.000Z"),
+            ("SC 13D/A", "2024-01-05", "2024-01-05T10:00:00.000Z"),
+            ("SC 13G/A", "2024-01-06", "2024-01-06T10:00:00.000Z"),
+            ("4", "2024-01-07", "2024-01-07T10:00:00.000Z"),  # not 13D/13G
+        ]
+    )
+    _patch_fetch_json(mocker, source, submissions)
+
+    rows = await source.fetch_13d_13g_filings("MSFT", start=date(2024, 1, 1), end=date(2024, 1, 31))
+
+    forms = {r["form"] for r in rows}
+    assert forms == {"SC 13D", "SC 13G", "SC 13D/A", "SC 13G/A"}
+
+
+@pytest.mark.asyncio
+async def test_fetch_form4_filings_falls_back_to_filing_date_when_acceptance_missing(
+    mocker: MockerFixture,
+) -> None:
+    # Older submissions JSON entries sometimes omit acceptanceDateTime — fall back
+    # to filingDate so we don't drop legitimate rows.
+    source = SecEdgarSource()
+    submissions = _submissions_pit([("4", "2024-01-05", "")])
+    _patch_fetch_json(mocker, source, submissions)
+
+    rows = await source.fetch_form4_filings("MSFT", start=date(2024, 1, 1), end=date(2024, 1, 10))
+    assert len(rows) == 1
+    assert rows[0]["acceptedDate"] == date(2024, 1, 5)

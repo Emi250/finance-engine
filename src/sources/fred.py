@@ -201,7 +201,6 @@ class FredSource(AbstractSource):
             series = await self.fetch_dgs10(client, cache=cache)
         return series.latest_value
 
-    # TODO(sprint7): real HTTP/parsing impl before baseline run
     async def fetch_observations_alfred(
         self,
         *,
@@ -214,12 +213,44 @@ class FredSource(AbstractSource):
         each observation carries a `realtime_start` / `realtime_end` so we
         can query the series *as it was known on* a historical date — no
         revision look-ahead. The PIT wrapper (`FredPIT`) calls this and
-        clips to `realtime_start <= horizon.cutoff`.
+        clips defensively to `realtime_start <= horizon.cutoff`.
+
+        Server-side we ask FRED for every vintage published on or before
+        `realtime_end` by passing `realtime_start=1776-07-04` (FRED's
+        documented minimum realtime period). The response is one row per
+        `(observation_date, vintage_window)` tuple. Rows are returned
+        sorted by `realtime_start` ascending — the publication timeline.
 
         Returns a list of `{date, value, realtime_start, realtime_end}`
-        dicts ordered by `realtime_start` ascending.
+        dicts. `value` is `None` when FRED returns `"."` (missing).
         """
-        raise NotImplementedError("PIT-mode source method — implement before Phase 11 baseline run")
+        params: dict[str, Any] = {
+            "series_id": series_id,
+            "api_key": self._api_key,
+            "file_type": "json",
+            "sort_order": "asc",
+            "realtime_start": "1776-07-04",
+            "realtime_end": realtime_end.isoformat(),
+        }
+        async with self.client() as client:
+            raw = await self.fetch_json(client, self.ENDPOINT, params=params, cache=True)
+        return self._parse_alfred(raw)
+
+    @staticmethod
+    def _parse_alfred(raw: dict[str, Any]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for row in raw.get("observations", []):
+            raw_val = row.get("value", ".")
+            value = None if raw_val in (".", "", None) else float(raw_val)
+            out.append(
+                {
+                    "date": date.fromisoformat(row["date"]),
+                    "value": value,
+                    "realtime_start": date.fromisoformat(row["realtime_start"]),
+                    "realtime_end": date.fromisoformat(row["realtime_end"]),
+                }
+            )
+        return out
 
     async def fetch_all_fred_layer1(
         self,
