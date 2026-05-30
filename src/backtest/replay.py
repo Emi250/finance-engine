@@ -354,9 +354,20 @@ async def replay_snapshot(
     # Pull per-layer scores back out of `decision.layers` — the production
     # engine doesn't surface them as top-level fields.
     by_layer = {layer.layer: float(layer.score) for layer in decision.layers}
+    # Shape contract for calibration._build_edge_report: pillars is
+    # {layer_name: [{pillar, score, metadata}, ...]} — per-pillar IC walks
+    # this nested dict. Don't dump the whole LayerScore here; the engine
+    # snapshot lives in BacktestDecisionRow.layer{1,2,3}_score already.
     pillars_payload: dict[str, Any] = {
-        "layers": [layer.model_dump(mode="json") for layer in decision.layers],
-        "metadata": decision.metadata,
+        layer.layer: [
+            {
+                "pillar": p.pillar,
+                "score": float(p.score),
+                "metadata": p.metadata,
+            }
+            for p in layer.pillars
+        ]
+        for layer in decision.layers
     }
 
     return BacktestDecisionPayload(
