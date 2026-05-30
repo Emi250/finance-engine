@@ -22,7 +22,8 @@ from __future__ import annotations
 
 import asyncio
 import math
-from datetime import date
+from datetime import date, timedelta
+from decimal import Decimal
 from typing import Any
 
 import requests
@@ -342,6 +343,28 @@ class YFinanceSource(AbstractSource):
             )
         return rows
 
+    # TODO(sprint7): real HTTP/parsing impl before baseline run
+    async def fetch_ohlcv(
+        self,
+        ticker: str,
+        *,
+        start: date,
+        end: date,
+    ) -> Any:
+        """PIT-mode daily OHLCV fetch returning a `polars.DataFrame`.
+
+        Today production uses `fetch_history(ticker, period=...)` which
+        returns a `PriceHistory` Pydantic model relative to "now". This
+        variant takes an explicit `[start, end]` window and returns a
+        `polars.DataFrame` with columns
+        `date, open, high, low, close, volume` so the backtest pipeline
+        (Polars-first) can consume it without conversion.
+
+        Wrapper (`YFinancePIT`) clips returned rows to `<= horizon.cutoff`
+        defensively even though yfinance shouldn't return future bars.
+        """
+        raise NotImplementedError("PIT-mode source method — implement before Phase 11 baseline run")
+
     # ===== Options =====
 
     async def fetch_option_expirations(self, ticker: str, *, cache: bool = True) -> list[date]:
@@ -628,6 +651,82 @@ class YFinanceSource(AbstractSource):
             ticker, period="5d", interval="1d", cache=cache, cache_ttl=60
         )
         return history.latest_close
+
+    # ===== Historical close at a specific date (outcome tracking) =====
+
+    async def fetch_price_at_date(
+        self, ticker: str, target: date, *, cache: bool = True
+    ) -> tuple[Decimal, date] | None:
+        """Return the close on `target`, falling back to the prior trading day.
+
+        Behavior contract (used by `OutcomeEvaluator`):
+        - `target > today` → `None` (we don't predict the future).
+        - If `target` is a weekend or US holiday, walk backwards until we
+          find a trading day. Give up after 5 calendar days of gap —
+          that's almost always a permanently delisted ticker.
+        - On success returns `(Decimal close, actual_trading_date)` so the
+          caller can record which day was effectively measured.
+
+        Cached for 30 days under `price_at_date::{ticker}::{date}`. Closed
+        prices are immutable, so we never want to refetch.
+        """
+        if target > date.today():
+            return None
+
+        key = (
+            self._cache_key("price_at_date", {"t": ticker.upper(), "d": target.isoformat()})
+            if cache
+            else None
+        )
+        raw = await self._run_blocking(
+            f"price_at_date({ticker},{target})",
+            key,
+            30 * 24 * 60 * 60,  # 30 days — closed prices are immutable
+            self._raw_price_at_date,
+            ticker,
+            target.isoformat(),
+        )
+        if raw is None:
+            return None
+        return Decimal(str(raw["close"])), date.fromisoformat(raw["actual_date"])
+
+    @staticmethod
+    def _raw_price_at_date(ticker: str, target_iso: str) -> dict[str, Any] | None:
+        target = date.fromisoformat(target_iso)
+        # Pull a window that contains `target` plus a 7-day backwards cushion;
+        # yfinance's `end` parameter is exclusive so we add one day.
+        start = target - timedelta(days=7)
+        end = target + timedelta(days=1)
+        df = yf.Ticker(ticker).history(
+            start=start.isoformat(),
+            end=end.isoformat(),
+            interval="1d",
+            auto_adjust=False,
+        )
+        if df is None or df.empty:
+            return None
+        df = df.reset_index()
+        date_col = "Date" if "Date" in df.columns else "Datetime"
+        # Latest trading day on or before `target` within the 5-day backoff.
+        cutoff = target - timedelta(days=5)
+        best_date: date | None = None
+        best_close: float | None = None
+        for r in df.to_dict("records"):
+            d = r[date_col]
+            row_date = d.date() if hasattr(d, "date") else d
+            if not isinstance(row_date, date):
+                continue
+            if row_date > target or row_date < cutoff:
+                continue
+            close = _float_or_none(r["Close"])
+            if close is None:
+                continue
+            if best_date is None or row_date > best_date:
+                best_date = row_date
+                best_close = close
+        if best_date is None or best_close is None:
+            return None
+        return {"actual_date": best_date.isoformat(), "close": best_close}
 
     async def fetch_sector(self, ticker: str, *, cache: bool = True) -> str | None:
         """Sector classification (e.g. 'Technology', 'Financials') for the

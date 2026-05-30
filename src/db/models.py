@@ -8,6 +8,7 @@ denormalized snapshots, Pydantic models cross module boundaries.
 
 from __future__ import annotations
 
+import uuid as _uuid
 from datetime import date as _date
 from datetime import datetime
 from decimal import Decimal
@@ -24,14 +25,16 @@ from sqlalchemy import (
     Index,
     Integer,
     Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
+    Uuid,
     func,
     text,
 )
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 # JSONB stays JSONB on Postgres (prod), but falls back to JSON on SQLite so the
@@ -43,6 +46,12 @@ _JSONB = JSONB().with_variant(JSON(), "sqlite")
 # under the hood), but SQLite only autoincrements `INTEGER PRIMARY KEY`. The
 # variant keeps prod on BIGINT while letting the test fixture roll forward ids.
 _BIGINT_AUTOINC = BigInteger().with_variant(Integer(), "sqlite")
+
+# UUID is native on Postgres; on SQLite we round-trip via CHAR(36) using
+# SQLAlchemy 2.0's cross-dialect `Uuid` type, which converts uuid.UUID ↔ str
+# transparently so the test fixture can use sqlite+aiosqlite without any
+# manual TypeDecorator. Postgres still uses the native `UUID` representation.
+_UUID = Uuid(as_uuid=True).with_variant(UUID(as_uuid=True), "postgresql")
 
 
 class Base(DeclarativeBase):
@@ -437,6 +446,99 @@ class AnalystAccuracy(Base):
     n_predictions: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
 
 
+# =====================================================================
+# Backtest subsystem (Sprint 7)
+# =====================================================================
+
+
+class BacktestRunRow(Base):
+    __tablename__ = "backtest_runs"
+
+    id: Mapped[_uuid.UUID] = mapped_column(_UUID, primary_key=True, default=_uuid.uuid4)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    date_from: Mapped[_date] = mapped_column(Date, nullable=False)
+    date_to: Mapped[_date] = mapped_column(Date, nullable=False)
+    cadence: Mapped[str] = mapped_column(String(16), nullable=False)
+    universe: Mapped[list[str]] = mapped_column(_JSONB, nullable=False)
+    weights_version: Mapped[str] = mapped_column(String(64), nullable=False)
+    engine_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class BacktestSnapshotRow(Base):
+    __tablename__ = "backtest_snapshots"
+
+    id: Mapped[_uuid.UUID] = mapped_column(_UUID, primary_key=True, default=_uuid.uuid4)
+    run_id: Mapped[_uuid.UUID] = mapped_column(
+        _UUID,
+        ForeignKey("backtest_runs.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    ticker: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    as_of_date: Mapped[_date] = mapped_column(Date, nullable=False, index=True)
+    decision_input: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    data_quality: Mapped[dict[str, str]] = mapped_column(_JSONB, nullable=False)
+    built_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("run_id", "ticker", "as_of_date", name="uq_bt_snap_run_tic_date"),
+    )
+
+
+class BacktestDecisionRow(Base):
+    __tablename__ = "backtest_decisions"
+
+    id: Mapped[_uuid.UUID] = mapped_column(_UUID, primary_key=True, default=_uuid.uuid4)
+    snapshot_id: Mapped[_uuid.UUID] = mapped_column(
+        _UUID,
+        ForeignKey("backtest_snapshots.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[_uuid.UUID] = mapped_column(
+        _UUID,
+        ForeignKey("backtest_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    ticker: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    as_of_date: Mapped[_date] = mapped_column(Date, nullable=False, index=True)
+    layer1_score: Mapped[float] = mapped_column(Numeric(4, 2), nullable=False)
+    layer2_score: Mapped[float] = mapped_column(Numeric(4, 2), nullable=False)
+    layer3_score: Mapped[float] = mapped_column(Numeric(4, 2), nullable=False)
+    total_score: Mapped[float] = mapped_column(Numeric(4, 2), nullable=False)
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    pillars: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class BacktestOutcomeRow(Base):
+    __tablename__ = "backtest_outcomes"
+
+    id: Mapped[_uuid.UUID] = mapped_column(_UUID, primary_key=True, default=_uuid.uuid4)
+    decision_id: Mapped[_uuid.UUID] = mapped_column(
+        _UUID,
+        ForeignKey("backtest_decisions.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    run_id: Mapped[_uuid.UUID] = mapped_column(
+        _UUID,
+        ForeignKey("backtest_runs.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    window_days: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    target_date: Mapped[_date] = mapped_column(Date, nullable=False)
+    price_at_entry: Mapped[float] = mapped_column(Numeric(12, 4), nullable=False)
+    price_at_target: Mapped[float | None] = mapped_column(Numeric(12, 4), nullable=True)
+    spy_return: Mapped[float | None] = mapped_column(Numeric(8, 4), nullable=True)
+    ticker_return: Mapped[float | None] = mapped_column(Numeric(8, 4), nullable=True)
+    alpha: Mapped[float | None] = mapped_column(Numeric(8, 4), nullable=True)
+    hit: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+
 __all__ = [
     "Base",
     # Enums
@@ -465,4 +567,9 @@ __all__ = [
     "AnalystAccuracy",
     # Alerts
     "Alert",
+    # Backtest
+    "BacktestRunRow",
+    "BacktestSnapshotRow",
+    "BacktestDecisionRow",
+    "BacktestOutcomeRow",
 ]

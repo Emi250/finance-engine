@@ -27,6 +27,15 @@ class Settings(BaseSettings):
     newsapi_key: SecretStr = SecretStr("")
     alpha_vantage_key: SecretStr = SecretStr("")
     glassnode_api_key: SecretStr = SecretStr("")
+    # SEC EDGAR requires a descriptive User-Agent with contact info on every
+    # request (https://www.sec.gov/os/webmaster-faq#developers). Override via
+    # SEC_EDGAR_USER_AGENT with your own email before hitting the live API.
+    sec_edgar_user_agent: str = "investment-engine/1.0 (contact: set-SEC_EDGAR_USER_AGENT)"
+    # ISM Manufacturing PMI (SPEC §5, Layer 1 weight 0.15). Not available on
+    # FRED (discontinued for licensing) nor FMP's current API, so it's entered
+    # manually each month from ismworld.org. Leave unset → Layer 1 renormalizes
+    # the surviving 5 signals. Set ISM_PMI_MANUAL=48.7 (the headline index).
+    ism_pmi_manual: float | None = None
 
     # === Database ===
     database_url: str = (
@@ -37,6 +46,9 @@ class Settings(BaseSettings):
     # === Cache ===
     cache_dir: str = "./cache"
     redis_url: str | None = None
+
+    # === File-backed state (outcomes JSONL, portfolio JSON, etc.) ===
+    outcomes_base_dir: str = "./.data"
 
     # === Alerts ===
     telegram_bot_token: SecretStr = SecretStr("")

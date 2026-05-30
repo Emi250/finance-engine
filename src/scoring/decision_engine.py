@@ -28,6 +28,7 @@ Raw signals dict:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -35,6 +36,7 @@ from typing import Any
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.backtest.weights_config import WeightsConfig
 from src.db.models import ActionType as DBActionType
 from src.db.models import Decision as DBDecision
 from src.db.models import DecisionSource
@@ -43,7 +45,7 @@ from src.decisions.schemas import DecisionDelta
 from src.decisions.version import get_app_version
 from src.models.portfolio import Portfolio
 from src.portfolio.store import load_portfolio
-from src.scoring.base import ActionType, Decision, LayerScore
+from src.scoring.base import BUY_FAMILY, ActionType, Decision, LayerScore, TimingPlan
 from src.scoring.layer1_pipeline import run_layer1
 from src.scoring.layer2_selection import (
     LAYER2_ELIMINATED_SENTINEL,
@@ -54,6 +56,7 @@ from src.scoring.risk import apply_risk_overlay
 from src.sources.fred import FredSource
 from src.sources.google_trends import GoogleTrendsSource
 from src.sources.openinsider import OpenInsiderSource
+from src.sources.sec_edgar import SecEdgarSource
 from src.sources.yfinance_src import YFinanceSource
 
 
@@ -80,6 +83,16 @@ class SnapshotExtras:
 
 
 logger = structlog.get_logger(__name__)
+
+
+# Injected AI hook (SPEC §9 Mode 2). The engine stays deterministic and
+# LLM-free; callers pass a concrete advisor (e.g. a `functools.partial` over
+# `src.ai.decision_advisor.generate_timing_plan`) only when AI enrichment is
+# wanted. Returns `(plan, overrides)`; the engine attaches both before persist.
+TimingAdvisorFn = Callable[
+    [Decision, dict[str, Any], Portfolio, dict[str, float], "str | None"],
+    Awaitable[tuple[TimingPlan | None, list[str]]],
+]
 
 
 # ===== SPEC §8 weights =====
@@ -114,16 +127,24 @@ def map_score_to_action(total_score: float) -> tuple[ActionType, float]:
 # ===== Confidence (coverage-based MVP) =====
 
 
-def compute_confidence(layers: list[LayerScore]) -> float:
+def compute_confidence(
+    layers: list[LayerScore],
+    weights_override: WeightsConfig | None = None,
+) -> float:
     """Coverage of non-stub pillars, weighted by SPEC §8 layer weights.
 
     ETF-bypassed Layer 2 (no pillars) is treated as coverage=0; the layer's
     weight still counts against the total, so ETF decisions are honestly
     capped well below 1.0.
     """
+    weights = (
+        weights_override.layer_weights
+        if weights_override is not None and weights_override.layer_weights is not None
+        else LAYER_WEIGHTS
+    )
     total = 0.0
     for layer in layers:
-        weight = LAYER_WEIGHTS.get(layer.layer, 0.0)
+        weight = weights.get(layer.layer, 0.0)
         if not layer.pillars:
             # ETF bypass or elimination — no pillars to count.
             continue
@@ -218,9 +239,17 @@ def _extract_raw_signals(layers: list[LayerScore]) -> dict[str, Any]:
 # ===== Aggregation =====
 
 
-def _aggregate_total(layers: list[LayerScore]) -> float:
+def _aggregate_total(
+    layers: list[LayerScore],
+    weights_override: WeightsConfig | None = None,
+) -> float:
     """Weighted blended score (SPEC §8). Clamps to Pydantic [-2, 2] bound."""
-    total = sum(layer.score * LAYER_WEIGHTS[layer.layer] for layer in layers)
+    weights = (
+        weights_override.layer_weights
+        if weights_override is not None and weights_override.layer_weights is not None
+        else LAYER_WEIGHTS
+    )
+    total = sum(layer.score * weights[layer.layer] for layer in layers)
     return max(-2.0, min(2.0, total))
 
 
@@ -263,6 +292,8 @@ async def _run_layers(
     yfin: YFinanceSource,
     openinsider: OpenInsiderSource,
     google_trends: GoogleTrendsSource | None = None,
+    sec_edgar: SecEdgarSource | None = None,
+    weights_override: WeightsConfig | None = None,
 ) -> tuple[LayerScore, LayerScore, LayerScore]:
     """Run all 3 layers concurrently.
 
@@ -271,17 +302,23 @@ async def _run_layers(
 
     `fred` is now also passed to Layer 2 (for the DGS10 10y treasury yield
     used by the valuation pillar's FCF-yield-spread signal); `google_trends`
-    feeds the sentiment_contrarian pillar.
+    feeds the sentiment_contrarian pillar; `sec_edgar` feeds the smart_money
+    pillar's 13D/13G signal.
+
+    `weights_override`, when not None, forwards to each layer aggregator so
+    backtests can replay the same decisions with alternate weights.
     """
-    l1_task = run_layer1(fred, yfin)
+    l1_task = run_layer1(fred, yfin, weights_override=weights_override)
     l2_task = compute_layer2(
         ticker,
         yfin=yfin,
         openinsider=openinsider,
         fred=fred,
         google_trends=google_trends,
+        sec_edgar=sec_edgar,
+        weights_override=weights_override,
     )
-    l3_task = compute_layer3(ticker, yfin=yfin)
+    l3_task = compute_layer3(ticker, yfin=yfin, weights_override=weights_override)
     l1, l2, l3 = await asyncio.gather(l1_task, l2_task, l3_task)
     return l1, l2, l3
 
@@ -395,10 +432,13 @@ async def compute_decision(
     yfin: YFinanceSource,
     openinsider: OpenInsiderSource,
     google_trends: GoogleTrendsSource | None = None,
+    sec_edgar: SecEdgarSource | None = None,
     db: AsyncSession | None = None,
     persist: bool = True,
     as_of: datetime | None = None,
     source: DecisionSource = DecisionSource.ON_DEMAND,
+    timing_advisor: TimingAdvisorFn | None = None,
+    weights_override: WeightsConfig | None = None,
 ) -> tuple[Decision, dict[str, Any], DecisionDelta]:
     """End-to-end decision for one ticker.
 
@@ -413,6 +453,13 @@ async def compute_decision(
 
     `db` is required when `persist=True`. Pass `persist=False` + `db=None`
     for in-memory dry runs.
+
+    `timing_advisor` (SPEC §9 Mode 2) is an optional injected hook: when
+    provided AND the action is in `BUY_FAMILY`, it produces a `TimingPlan`
+    that is attached BEFORE persistence (so the snapshot's `timing_plan_json`
+    is populated). Keeping it injected preserves the engine's determinism —
+    the LLM dependency lives in `src.ai.decision_advisor`, not here. Failures
+    degrade to `timing_plan=None` and never block the decision.
     """
     normalized = ticker.upper()
     ts = as_of or datetime.now(UTC)
@@ -425,6 +472,8 @@ async def compute_decision(
         yfin=yfin,
         openinsider=openinsider,
         google_trends=google_trends,
+        sec_edgar=sec_edgar,
+        weights_override=weights_override,
     )
     layers = [layer1, layer2, layer3]
     raw_signals = _extract_raw_signals(layers)
@@ -437,7 +486,9 @@ async def compute_decision(
             reasons=layer2.metadata.get("reasons"),
         )
         pre_overlay_action = decision.action
-        decision, portfolio = await _apply_overlay(decision, normalized, raw_signals, yfin=yfin)
+        decision, portfolio, _prices, _sector = await _apply_overlay(
+            decision, normalized, raw_signals, yfin=yfin
+        )
         delta = await _resolve_delta(db, normalized, decision, layers, ts, persist=persist)
         if persist and db is not None:
             extras = _build_extras(
@@ -458,9 +509,9 @@ async def compute_decision(
         )
 
     # ---- Aggregate ----
-    total_score = _aggregate_total(layers)
+    total_score = _aggregate_total(layers, weights_override)
     action, position_size_pct = map_score_to_action(total_score)
-    confidence = compute_confidence(layers)
+    confidence = compute_confidence(layers, weights_override)
 
     decision_metadata: dict[str, Any] = {}
     if is_etf:
@@ -487,7 +538,20 @@ async def compute_decision(
     pre_overlay_action = decision.action
 
     # ---- Risk overlay (SPEC §11) ----
-    decision, portfolio = await _apply_overlay(decision, normalized, raw_signals, yfin=yfin)
+    decision, portfolio, prices, sector = await _apply_overlay(
+        decision, normalized, raw_signals, yfin=yfin
+    )
+
+    # ---- Tactical timing plan (SPEC §9 Mode 2, optional injected AI) ----
+    await _maybe_attach_timing_plan(
+        decision,
+        raw_signals,
+        portfolio=portfolio,
+        prices=prices,
+        sector=sector,
+        timing_advisor=timing_advisor,
+        log=log,
+    )
 
     log.info(
         "decision_computed",
@@ -496,6 +560,7 @@ async def compute_decision(
         position_size_pct=decision.position_size_pct,
         confidence=decision.confidence,
         risk_overrides=len(decision.risk_overrides),
+        timing_plan=decision.timing_plan is not None,
         etf_bypass=is_etf,
     )
 
@@ -583,12 +648,13 @@ async def _apply_overlay(
     raw_signals: dict[str, Any],
     *,
     yfin: YFinanceSource,
-) -> tuple[Decision, Portfolio]:
+) -> tuple[Decision, Portfolio, dict[str, float], str | None]:
     """Load portfolio, gather prices + sector, run the risk overlay.
 
-    Returns the (mutated) decision AND the portfolio that was loaded — the
-    portfolio is captured into the snapshot so historical decisions can be
-    re-explained against the holdings at decision time.
+    Returns the (mutated) decision, the portfolio that was loaded, the resolved
+    `prices` map, and the ticker's `sector`. The portfolio is captured into the
+    snapshot so historical decisions can be re-explained against the holdings at
+    decision time; `prices`/`sector` are reused by the optional timing advisor.
 
     Failures degrade gracefully: portfolio loads to defaults if the JSON
     is missing; sector lookup returns None and the overlay skips
@@ -623,12 +689,46 @@ async def _apply_overlay(
         prices=prices,
     )
     decision.risk_overrides = overrides
-    return decision, portfolio
+    return decision, portfolio, prices, sector
+
+
+async def _maybe_attach_timing_plan(
+    decision: Decision,
+    raw_signals: dict[str, Any],
+    *,
+    portfolio: Portfolio,
+    prices: dict[str, float],
+    sector: str | None,
+    timing_advisor: TimingAdvisorFn | None,
+    log: Any,
+) -> None:
+    """Attach a Gemini timing plan to `decision` in-place (SPEC §9 Mode 2).
+
+    No-op unless an advisor is injected AND the action is in `BUY_FAMILY`. The
+    advisor call is wrapped so any Gemini/validation failure degrades to
+    `timing_plan=None` — it must never block the deterministic decision.
+    """
+    if timing_advisor is None or decision.action not in BUY_FAMILY:
+        return
+    try:
+        plan, overrides = await timing_advisor(decision, raw_signals, portfolio, prices, sector)
+    except Exception as exc:  # noqa: BLE001 — best-effort, never blocks the decision
+        log.warning(
+            "timing_advisor_failed",
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
+        return
+    if plan is not None:
+        decision.timing_plan = plan
+        if overrides:
+            decision.claude_overrides = [*decision.claude_overrides, *overrides]
 
 
 __all__ = [
     "LAYER_WEIGHTS",
     "SnapshotExtras",
+    "TimingAdvisorFn",
     "compute_confidence",
     "compute_decision",
     "map_score_to_action",

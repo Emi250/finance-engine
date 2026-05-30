@@ -66,6 +66,45 @@ def _user_timestamp(alert: DBAlert) -> str:
     return escape_markdown_v2(local.strftime("%Y-%m-%d %H:%M %Z"))
 
 
+def _render_timing_plan(plan: dict[str, Any]) -> list[str]:
+    """Render the tactical timing block (SPEC §13: CUÁNDO / NO COMPRAR / STOP / EVENTOS).
+
+    Returns a list of MarkdownV2 lines, or empty if the plan is absent. Each
+    dynamic value is escaped; the section emojis are literal (not specials).
+    """
+    lines: list[str] = []
+
+    entries = plan.get("entries") or []
+    if entries:
+        lines.append("")
+        lines.append("📅 *CUÁNDO:*")
+        for e in entries:
+            pct = _fmt_num(e.get("pct"), 0)
+            lines.append(f"  ✓ {pct}% — {_esc(e.get('trigger'))}")
+
+    no_go = plan.get("no_go_conditions") or []
+    if no_go:
+        lines.append("")
+        lines.append("🛑 *NO COMPRAR SI:*")
+        for cond in no_go:
+            lines.append(f"  • {_esc(cond)}")
+
+    if plan.get("stop_loss_price") is not None or plan.get("stop_loss_pct") is not None:
+        price = _fmt_num(plan.get("stop_loss_price"), 2)
+        pct = _fmt_num(plan.get("stop_loss_pct"), 1, signed=True)
+        lines.append("")
+        lines.append(f"🎯 *STOP LOSS:* {price} \\({pct}%\\)")
+
+    events = plan.get("upcoming_events") or []
+    if events:
+        lines.append("")
+        lines.append("📌 *EVENTOS:*")
+        for ev in events:
+            lines.append(f"  • {_esc(ev)}")
+
+    return lines
+
+
 def _render_new_strong(alert: DBAlert) -> str:
     payload: dict[str, Any] = alert.payload or {}
     header = f"{_severity_prefix(alert.severity)} *NEW STRONG SIGNAL* — *{_esc(alert.ticker)}*"
@@ -75,6 +114,8 @@ def _render_new_strong(alert: DBAlert) -> str:
         f"Action: *{_esc(payload.get('action'))}*",
         f"Total score: {_fmt_num(payload.get('total_score'), 3, signed=True)}",
     ]
+    if payload.get("position_size_pct") is not None:
+        body.append(f"Target: {_fmt_num(payload.get('position_size_pct'), 1)}% portfolio")
     top = payload.get("top_3_pillars") or []
     if top:
         body.append("")
@@ -83,6 +124,9 @@ def _render_new_strong(alert: DBAlert) -> str:
             body.append(
                 f"• {_esc(entry.get('pillar'))}: {_fmt_num(entry.get('score'), 3, signed=True)}"
             )
+    timing = payload.get("timing_plan")
+    if timing:
+        body.extend(_render_timing_plan(timing))
     excerpt = payload.get("reasoning_excerpt") or ""
     if excerpt:
         body.append("")

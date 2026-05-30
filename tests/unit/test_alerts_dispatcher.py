@@ -342,3 +342,37 @@ async def test_alert_payload_fields_persisted(db_session: AsyncSession) -> None:
     assert score_change.payload["score_current"] == pytest.approx(1.8)
     assert score_change.payload["delta"] == pytest.approx(1.3)
     assert score_change.payload["days_since_previous"] == pytest.approx(2.0)
+
+
+def test_build_payload_new_strong_serializes_timing_plan() -> None:
+    """A decision carrying a TimingPlan surfaces it in the NEW_STRONG payload."""
+    from src.alerts.dispatcher import _build_payload_new_strong
+    from src.scoring.base import EntryStep, TimingPlan
+
+    decision = _decision(action=ActionType.STRONG_BUY, total_score=1.8)
+    decision.timing_plan = TimingPlan(
+        timing_advice="scale_in",
+        entries=[EntryStep(pct_of_target=60, trigger="market_open")],
+        stop_loss_price=165.0,
+        stop_loss_pct=-15.0,
+        no_go_conditions=["VIX>25", "gap_up>3%"],
+        upcoming_events=["Earnings 2026-08-27"],
+        narrative="x",
+        generated_at=NOW,
+    )
+
+    payload = _build_payload_new_strong(decision)
+
+    assert payload["position_size_pct"] == pytest.approx(5.0)
+    tp = payload["timing_plan"]
+    assert tp["timing_advice"] == "scale_in"
+    assert tp["entries"][0]["pct"] == 60
+    assert tp["stop_loss_pct"] == -15.0
+    assert tp["no_go_conditions"] == ["VIX>25", "gap_up>3%"]
+
+
+def test_build_payload_new_strong_omits_timing_plan_when_absent() -> None:
+    from src.alerts.dispatcher import _build_payload_new_strong
+
+    payload = _build_payload_new_strong(_decision(action=ActionType.STRONG_BUY))
+    assert "timing_plan" not in payload

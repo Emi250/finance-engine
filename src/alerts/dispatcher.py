@@ -63,13 +63,40 @@ def _top_n_pillars(decision: Decision, n: int) -> list[dict[str, Any]]:
     return [{"pillar": name, "score": score} for name, score in flat[:n]]
 
 
-def _build_payload_new_strong(decision: Decision) -> dict[str, Any]:
+def _timing_plan_payload(decision: Decision) -> dict[str, Any] | None:
+    """Serialize the decision's timing plan for the alert payload (SPEC §13).
+
+    Returns `None` when no plan was generated (HOLD/SELL family, AI disabled,
+    or Gemini failed) so the template can omit the "📅 CUÁNDO" block cleanly.
+    """
+    tp = decision.timing_plan
+    if tp is None:
+        return None
     return {
+        "timing_advice": tp.timing_advice,
+        "entries": [
+            {"pct": e.pct_of_target, "trigger": e.trigger, "conditions": e.conditions}
+            for e in tp.entries
+        ],
+        "stop_loss_price": tp.stop_loss_price,
+        "stop_loss_pct": tp.stop_loss_pct,
+        "no_go_conditions": tp.no_go_conditions,
+        "upcoming_events": tp.upcoming_events,
+    }
+
+
+def _build_payload_new_strong(decision: Decision) -> dict[str, Any]:
+    payload: dict[str, Any] = {
         "action": decision.action.value,
         "total_score": decision.total_score,
+        "position_size_pct": decision.position_size_pct,
         "top_3_pillars": _top_n_pillars(decision, 3),
         "reasoning_excerpt": _reasoning_excerpt(decision),
     }
+    timing = _timing_plan_payload(decision)
+    if timing is not None:
+        payload["timing_plan"] = timing
+    return payload
 
 
 def _build_payload_score_change(delta: DecisionDelta) -> dict[str, Any]:

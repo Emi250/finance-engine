@@ -12,6 +12,7 @@ up real scores automatically — no signature changes.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from functools import partial
 from typing import Annotated
 
 import structlog
@@ -20,18 +21,28 @@ from pydantic import BaseModel
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.ai.decision_advisor import synthesize_full_decision
+from src.ai.decision_advisor import generate_timing_plan, synthesize_full_decision
 from src.api.dependencies import (
     get_fred_source,
     get_google_trends_source,
     get_openinsider_source,
+    get_outcome_evaluator,
+    get_sec_edgar_source,
     get_yfinance_source,
 )
 from src.config import settings
 from src.db.models import Decision as DBDecision
 from src.db.session import get_session
 from src.decisions.schemas import DecisionDelta, DecisionSnapshotOut
-from src.scoring.base import ActionType, Decision, LayerScore, PillarScore, RiskOverride
+from src.outcomes.evaluator import OutcomeEvaluator
+from src.scoring.base import (
+    ActionType,
+    Decision,
+    LayerScore,
+    PillarScore,
+    RiskOverride,
+    TimingPlan,
+)
 from src.scoring.decision_engine import compute_decision
 from src.scoring.layer2_selection import (
     INSIDER_LOOKBACK_DAYS,
@@ -46,6 +57,7 @@ from src.sources.base import SourceError
 from src.sources.fred import FredSource
 from src.sources.google_trends import GoogleTrendsSource, TrendSeries
 from src.sources.openinsider import OpenInsiderSource
+from src.sources.sec_edgar import SecEdgarSource
 from src.sources.yfinance_src import (
     EarningsHistory,
     EpsTrend,
@@ -374,6 +386,7 @@ class DecisionResponse(BaseModel):
     claude_overrides: list[str]
     metadata: dict[str, object]
     reasoning_md: str | None = None
+    timing_plan: TimingPlan | None = None
     raw_signals: dict[str, object]
     delta: DecisionDelta
 
@@ -404,6 +417,7 @@ class DecisionResponse(BaseModel):
             claude_overrides=decision.claude_overrides,
             metadata=meta,
             reasoning_md=decision.reasoning_md if include_reasoning else None,
+            timing_plan=decision.timing_plan,
             raw_signals=raw_signals,
             delta=delta,
         )
@@ -420,7 +434,9 @@ async def get_ticker_decision(
     yfin: Annotated[YFinanceSource, Depends(get_yfinance_source)],
     openinsider: Annotated[OpenInsiderSource, Depends(get_openinsider_source)],
     google_trends: Annotated[GoogleTrendsSource, Depends(get_google_trends_source)],
+    sec_edgar: Annotated[SecEdgarSource, Depends(get_sec_edgar_source)],
     db: Annotated[AsyncSession, Depends(get_session)],
+    outcome_evaluator: Annotated[OutcomeEvaluator, Depends(get_outcome_evaluator)],
     synthesis: Annotated[
         bool, Query(description="Append Gemini-generated reasoning_md (slower).")
     ] = False,
@@ -448,6 +464,16 @@ async def get_ticker_decision(
     """
     normalized = _validate_ticker(ticker)
 
+    # Timing plan generation (SPEC §9 Mode 2) is gated behind the same
+    # `synthesis` flag as the reasoning narrative — both are slower AI steps,
+    # so the default dashboard path stays LLM-free. The advisor is attached
+    # inside `compute_decision` so the snapshot persists the plan too.
+    timing_advisor = (
+        partial(generate_timing_plan, watchlist={t.upper() for t in settings.watchlist})
+        if synthesis
+        else None
+    )
+
     try:
         decision, raw_signals, delta = await compute_decision(
             normalized,
@@ -455,8 +481,10 @@ async def get_ticker_decision(
             yfin=yfin,
             openinsider=openinsider,
             google_trends=google_trends,
+            sec_edgar=sec_edgar,
             db=db,
             persist=persist,
+            timing_advisor=timing_advisor,
         )
     except SourceError as exc:
         logger.error("decision_source_error", ticker=normalized, error=str(exc)[:200])
@@ -464,6 +492,9 @@ async def get_ticker_decision(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=f"upstream source failed: {exc}",
         ) from exc
+
+    if persist:
+        await _seed_outcome_skeleton(outcome_evaluator, db, normalized, decision.timestamp)
 
     if synthesis:
         try:
@@ -484,6 +515,51 @@ async def get_ticker_decision(
     return DecisionResponse.from_decision(
         decision, raw_signals, include_reasoning=synthesis, delta=delta
     )
+
+
+async def _seed_outcome_skeleton(
+    evaluator: OutcomeEvaluator,
+    db: AsyncSession,
+    ticker: str,
+    decision_timestamp: datetime,
+) -> None:
+    """Best-effort: create the empty outcome row for the just-persisted decision.
+
+    `compute_decision` lets the DB stamp `created_at` itself via `func.now()`,
+    so we can't use the in-memory `decision.timestamp` as the FK directly.
+    We re-query the latest snapshot for the ticker (just inserted, same
+    transaction context) and use its actual `created_at`.
+
+    Errors are logged but do not fail the user-facing request — outcome
+    tracking is a background concern.
+    """
+    try:
+        stmt = (
+            select(DBDecision)
+            .where(DBDecision.ticker == ticker)
+            .order_by(desc(DBDecision.created_at))
+            .limit(1)
+        )
+        row = (await db.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            logger.warning("outcome_skeleton_skipped_no_row", ticker=ticker)
+            return
+        if row.entry_price is None:
+            logger.info(
+                "outcome_skeleton_skipped_no_entry_price",
+                ticker=ticker,
+                decision_id=row.id,
+            )
+            return
+        await evaluator.ensure_outcome_exists(ticker, row.created_at, session=db)
+    except Exception as exc:  # noqa: BLE001 — never fail the request over a side effect
+        logger.warning(
+            "outcome_skeleton_seed_failed",
+            ticker=ticker,
+            decision_ts=decision_timestamp.isoformat(),
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
 
 
 def _snapshot_from_row(row: DBDecision) -> DecisionSnapshotOut:
@@ -509,6 +585,7 @@ def _snapshot_from_row(row: DBDecision) -> DecisionSnapshotOut:
         raw_signals=row.raw_signals or {},
         portfolio_snapshot=row.portfolio_snapshot or {},
         reasoning_md=row.reasoning_md,
+        timing_plan=row.timing_plan_json,
         app_version=row.app_version,
     )
 

@@ -16,6 +16,14 @@ from src.scoring.layer2_selection import (
     score_earnings_momentum,
     score_smart_money,
 )
+from src.sources.sec_edgar import (
+    FORM_13D,
+    FORM_13D_A,
+    FORM_13G,
+    FORM_13G_A,
+    Sec13DFiling,
+    Sec13DResult,
+)
 from src.sources.yfinance_src import (
     EarningsHistory,
     EarningsSurprise,
@@ -225,6 +233,58 @@ def test_pillar_has_four_signals_with_correct_weights() -> None:
         "13d_13g_filings": 0.15,
         "congressional_buys": 0.10,
     }
+
+
+# ===== 13d_13g_filings signal (SEC EDGAR) =====
+
+
+def _sec_result(*forms: str, unmapped: bool = False) -> Sec13DResult:
+    filings = [
+        Sec13DFiling(form=f, filing_date=date(2026, 5, 1), accession=f"acc-{i}")
+        for i, f in enumerate(forms)
+    ]
+    return Sec13DResult(ticker="MSFT", cik="0000789019", filings=filings, unmapped=unmapped)
+
+
+@pytest.mark.parametrize(
+    "forms,expected",
+    [
+        ((FORM_13D,), 2.0),  # new activist stake
+        ((FORM_13G,), 1.0),  # new passive >5% holder
+        ((FORM_13G, FORM_13D), 2.0),  # 13D dominates
+        ((FORM_13D_A,), 0.5),  # amendment only
+        ((FORM_13G_A,), 0.5),
+        ((), 0.0),  # empty (mapped, no recent filings)
+    ],
+)
+def test_13d_13g_signal_scores(forms: tuple[str, ...], expected: float) -> None:
+    pillar = score_smart_money("MSFT", [], NOW, _sec_result(*forms))
+    sig = next(s for s in pillar.signals if s.name == "13d_13g_filings")
+    assert sig.score == expected
+    assert sig.metadata.get("pending") is None  # real data → not a placeholder
+    assert sig.value == float(len(forms))
+
+
+def test_13d_13g_signal_pending_when_no_sec_data() -> None:
+    pillar = score_smart_money("MSFT", [], NOW, None)
+    sig = next(s for s in pillar.signals if s.name == "13d_13g_filings")
+    assert sig.score == 0.0
+    assert sig.metadata.get("pending") is True
+
+
+def test_13d_13g_signal_unmapped_ticker_is_neutral_with_flag() -> None:
+    pillar = score_smart_money("MSFT", [], NOW, _sec_result(unmapped=True))
+    sig = next(s for s in pillar.signals if s.name == "13d_13g_filings")
+    assert sig.score == 0.0
+    assert sig.metadata.get("missing_data") is True
+
+
+def test_13d_13g_lifts_pillar_score_above_insider_only() -> None:
+    """A new SC 13D adds its weighted contribution on top of insider buying."""
+    insider_only = score_smart_money("MSFT", [], NOW, None)
+    with_13d = score_smart_money("MSFT", [], NOW, _sec_result(FORM_13D))
+    # 13D scores +2 at weight 0.15 → +0.30 to the pillar.
+    assert with_13d.score == pytest.approx(insider_only.score + 2.0 * 0.15, rel=1e-6)
 
 
 # ===== Model validation =====

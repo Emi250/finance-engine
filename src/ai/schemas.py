@@ -66,6 +66,23 @@ class MarketContext(BaseModel):
     upcoming_events: list[MarketEvent] = Field(default_factory=list)
 
 
+class TimingPortfolioView(BaseModel):
+    """Flat, ticker-specific portfolio snapshot for the Timing Advisor prompt.
+
+    The full `src.models.portfolio.Portfolio` exposes price-dependent helpers
+    (`position_pct(ticker, prices)`, `sector_pct(sector, prices)`, ...). The
+    timing prompt only needs four already-resolved numbers about *this* ticker,
+    so we precompute them once in `decision_advisor.generate_timing_plan` and
+    pass this flat view to `format_timing_context`. Keeps the prompt formatter
+    free of pricing logic and trivially type-checkable.
+    """
+
+    position_pct: float = Field(ge=0)  # % of portfolio currently in this ticker
+    cash_pct: float = Field(ge=0)  # idle cash as % of portfolio
+    sector_pct: float = Field(ge=0)  # % of portfolio in this ticker's sector
+    days_since_last_alert: int | None = None  # None if never alerted
+
+
 __all__ = [
     "BUY_FAMILY",
     "SELL_FAMILY",
@@ -79,4 +96,5 @@ __all__ = [
     "Signal",
     "TimingAdvice",
     "TimingPlan",
+    "TimingPortfolioView",
 ]

@@ -39,6 +39,7 @@ from src.scoring.base import LayerScore, PillarScore, Signal
 from src.sources.yfinance_src import PriceHistory
 
 if TYPE_CHECKING:
+    from src.backtest.weights_config import WeightsConfig
     from src.sources.yfinance_src import YFinanceSource
 
 logger = structlog.get_logger(__name__)
@@ -393,16 +394,49 @@ def aggregate_layer3(signals: list[Signal], as_of: datetime) -> LayerScore:
     )
 
 
+def _apply_layer3_weight_override(
+    signals: list[Signal], override: WeightsConfig | None
+) -> list[Signal]:
+    """If `override.layer3_signal_weights` is set, replace each signal's weight.
+
+    Logs a warning for any override key that doesn't match a real signal name —
+    the production weight survives, but a silent typo (e.g. `rsi_week`) would
+    otherwise look like the override "worked" while changing nothing.
+    """
+    if override is None or override.layer3_signal_weights is None:
+        return signals
+    weights = override.layer3_signal_weights
+    known = {sig.name for sig in signals}
+    unknown = set(weights) - known
+    if unknown:
+        logger.warning(
+            "layer3_weight_override_unknown_signals",
+            unknown=sorted(unknown),
+            known=sorted(known),
+        )
+    out: list[Signal] = []
+    for sig in signals:
+        if sig.name in weights and sig.weight != weights[sig.name]:
+            out.append(sig.model_copy(update={"weight": weights[sig.name]}))
+        else:
+            out.append(sig)
+    return out
+
+
 async def compute_layer3(
     ticker: str,
     *,
     yfin: YFinanceSource,
     as_of: datetime | None = None,
+    weights_override: WeightsConfig | None = None,
 ) -> LayerScore:
     """End-to-end Layer 3: fetch OHLCV → score 5 signals → aggregate.
 
     Unlike Layer 2, ETFs are *not* bypassed — pure technical signals apply
     to every ticker (SPY/XLE included).
+
+    `weights_override.layer3_signal_weights`, when supplied, replaces the
+    production per-signal weights before aggregation.
     """
     normalized = ticker.upper()
     ts = as_of or datetime.now(UTC)
@@ -418,6 +452,7 @@ async def compute_layer3(
         compute_rsi_weekly(weekly, ts),
         compute_realized_vol_regime(daily, ts),
     ]
+    signals = _apply_layer3_weight_override(signals, weights_override)
 
     score = aggregate_layer3(signals, ts)
     logger.info(

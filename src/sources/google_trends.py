@@ -141,6 +141,14 @@ class GoogleTrendsSource(AbstractSource):
             self.cache_set(cache_key, values)
         return TrendSeries(ticker=normalized, keyword=keyword, weekly_values=values)
 
+    # TODO(sprint7): PIT-mode variant. The backtest PIT wrapper
+    # (`GoogleTrendsPIT`) calls `fetch_interest_over_time(keyword=..., start=...,
+    # end=...)`. Today's live method takes `(ticker, keyword_suffix, window)`
+    # with `window="today 12-m"`. Before the Phase 11 baseline run we need
+    # either an overload that accepts an explicit `[start, end]` window
+    # (mapping to pytrends `timeframe="YYYY-MM-DD YYYY-MM-DD"`) or a sibling
+    # `fetch_interest_pit` method the wrapper can target instead.
+
     @staticmethod
     def _raw_interest_over_time(keyword: str, window: str) -> list[float]:
         """Sync pytrends call. Imported lazily so the module loads without pytrends installed.

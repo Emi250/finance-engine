@@ -26,6 +26,11 @@ logger = structlog.get_logger(__name__)
 
 _scheduler: AsyncIOScheduler | None = None
 
+# Outcome evaluation runs daily after the NY close so every window-target
+# date is reachable as soon as Yahoo publishes the day's close.
+OUTCOME_JOB_HOUR_UTC = 23
+OUTCOME_JOB_MINUTE_UTC = 30
+
 
 async def _run_watchlist_job() -> None:
     """APScheduler job target — fire one watchlist run, swallow nothing."""
@@ -35,8 +40,25 @@ async def _run_watchlist_job() -> None:
     )
 
 
+async def _run_outcome_evaluation_job() -> None:
+    """APScheduler job target — fire one outcome cycle."""
+    # Imported lazily so a stripped-down `python -m src.jobs.scheduler` boot
+    # doesn't blow up if `src.outcomes.*` ever picks up a heavy dep.
+    from src.api.dependencies import get_outcome_evaluator
+
+    evaluator = get_outcome_evaluator()
+    report = await evaluator.run_evaluation_cycle()
+    logger.info(
+        "outcome_job_done",
+        evaluated=report.evaluated_count,
+        pending=report.pending_count,
+        abandoned=report.abandoned_count,
+        errors=len(report.errors),
+    )
+
+
 def build_scheduler() -> AsyncIOScheduler:
-    """Construct + return the AsyncIOScheduler with the cron job registered."""
+    """Construct + return the AsyncIOScheduler with all cron jobs registered."""
     sched = AsyncIOScheduler(timezone=settings.watchlist_cron_timezone)
     trigger = CronTrigger(
         day_of_week=settings.watchlist_cron_day_of_week,
@@ -48,6 +70,19 @@ def build_scheduler() -> AsyncIOScheduler:
         _run_watchlist_job,
         trigger=trigger,
         id="watchlist_run",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+    )
+    outcome_trigger = CronTrigger(
+        hour=OUTCOME_JOB_HOUR_UTC,
+        minute=OUTCOME_JOB_MINUTE_UTC,
+        timezone="UTC",
+    )
+    sched.add_job(
+        _run_outcome_evaluation_job,
+        trigger=outcome_trigger,
+        id="outcome_evaluation_run",
         replace_existing=True,
         coalesce=True,
         max_instances=1,
