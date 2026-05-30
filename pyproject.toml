@@ -126,6 +126,8 @@ module = [
     "diskcache.*",
     "apscheduler.*",
     "selectolax.*",
+    "scipy.*",
+    "sklearn.*",
 ]
 ignore_missing_imports = true
 
