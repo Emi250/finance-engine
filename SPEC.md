@@ -827,11 +827,30 @@ Esto alimenta:
 - [ ] Página por ticker con drill-down a pilares
 - [ ] History con outcomes
 
-### Sprint 7 — Backtest & Calibración (días 22-25)
-- [ ] Backtest engine sobre data histórica
-- [ ] Análisis de qué señales tienen edge
-- [ ] Calibración inicial de pesos
-- [ ] Documentar baseline de performance
+### Sprint 7 — Backtest & Calibración: framework (días 22-25) ✅
+- [x] Backtest engine sobre data histórica — 3-pass pipeline (`ingest` → `replay` → `evaluate`) en `src/backtest/`, 4 tablas Alembic con aislamiento por `run_id`
+- [x] Análisis de qué señales tienen edge — `analyze_run` produce IC (Spearman), hit rate, decile lift, train/test split, stability flag por signal / pillar / layer / total
+- [x] Calibración inicial de pesos — optimizer (grid restringido + ridge no-negativo) emite `weights_suggested.yaml`; engine acepta `weights_override: WeightsConfig` aditivo sin tocar el path de producción (`weights_override=None` byte-idéntico a producción, pinned por test)
+- [x] CLI `scripts/backtest.py` con 6 subcomandos (ingest / replay / evaluate / run / calibrate / report)
+- [x] Spec: `docs/superpowers/specs/2026-05-29-sprint7-backtest-calibration-design.md`
+- [x] Plan: `docs/superpowers/plans/2026-05-29-sprint7-backtest-calibration.md`
+
+**Pendiente (movido a Sprint 8): baseline real.** Las 6 PIT-source methods quedaron como `NotImplementedError` (FRED ALFRED, SEC EDGAR Form 4 históricos, FMP earnings calendar histórico, CBOE put/call CSV, yfinance OHLCV con `[start, end]`, Google Trends con `[start, end]`). `docs/backtest/baseline-YYYY-MM-DD.md` aún no se generó — bloqueado por estas integraciones + run de varias horas con rate limits.
+
+### Sprint 8 — Baseline real & Sprint-7 follow-ups (días 26-29)
+- [ ] Implementar las 6 PIT source endpoints listadas arriba (con rate-limiting + cache agresivo)
+- [ ] Extender `build_snapshot` con fundamentals L2 (company_info, short_interest, valuation, quarterly_revenue, eps_trend, sector) + parser bridges en `_ReplaySources` para que pillars L2 dejen de degradar a neutral
+- [ ] Resolver follow-ups del final review:
+  - I4: `replay --weights-override` silencioso en segundo run (forzar `--force` o run-child)
+  - M1: GoogleTrends anti-look-ahead test débil (solo verifica `end=` kwarg)
+  - M2: `GoogleTrendsSource.fetch_interest_over_time` necesita overload `[start, end]` para que el wrapper PIT no tire `TypeError` en vivo
+  - M3: agregar `UniqueConstraint` en `backtest_outcomes(decision_id, window_days)` y `backtest_decisions(snapshot_id, run_id)`
+  - M4: guard `entry_price <= 0` en `compute_outcome`
+  - M5: Top/Bottom signals en report.md se solapan cuando hay <6 signals
+  - M6: `layer3_signal_weights` no exige completitud (keys faltantes pueden hacer sum > 1.0)
+  - M7: `BacktestDecisionRow.price_at_entry` vs `decisions.entry_price` se computan diferente — documentar en analytics
+- [ ] Correr `python scripts/backtest.py run --from 2023-01-01 --to 2024-12-31 --universe tier1,tier2` end-to-end
+- [ ] Hand-review y commit de `docs/backtest/baseline-2026-MM-DD.md` + `reports/backtest/<run_id>/weights_suggested.yaml`
 
 ---
 
