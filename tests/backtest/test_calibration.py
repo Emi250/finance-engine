@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from src.backtest.calibration import information_coefficient
+from src.backtest.calibration import (
+    decile_lift,
+    hit_rate_by_sign,
+    information_coefficient,
+)
 
 
 def test_ic_perfect_signal_is_one() -> None:
@@ -31,3 +35,20 @@ def test_ic_drops_nan_pairs() -> None:
     # Insufficient samples → (nan, nan).
     assert np.isnan(ic)
     assert np.isnan(p)
+
+
+# ----- Task 7.2: hit_rate_by_sign + decile_lift -----
+
+
+def test_hit_rate_perfect_sign_match() -> None:
+    signal = np.array([1.0, -0.5, 0.7, -0.2])
+    excess = np.array([0.02, -0.01, 0.03, -0.005])
+    assert hit_rate_by_sign(signal, excess) == pytest.approx(1.0)
+
+
+def test_decile_lift_monotonic_signal() -> None:
+    rng = np.random.default_rng(seed=0)
+    signal = rng.normal(size=500)
+    forward = 0.5 * signal + rng.normal(size=500) * 0.01
+    lift = decile_lift(signal, forward)
+    assert lift > 0
