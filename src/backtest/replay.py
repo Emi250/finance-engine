@@ -38,11 +38,14 @@ either degraded or read directly from the snapshot.
 from __future__ import annotations
 
 import math
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 import structlog
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.backtest.models import (
     BacktestDecisionPayload,
@@ -371,4 +374,92 @@ async def replay_snapshot(
     )
 
 
-__all__ = ["replay_snapshot"]
+async def replay_run(
+    run_id: UUID,
+    db: AsyncSession,
+    *,
+    weights_override: WeightsConfig | None = None,
+) -> int:
+    """Drive Pass 2 over every snapshot in `run_id`. Returns the number of
+    NEW decisions written (existing decisions are left alone — idempotent
+    on `(run_id, snapshot_id)`).
+
+    Per-snapshot resilience: an exception while replaying one snapshot is
+    logged and the loop continues. The run as a whole completes even with
+    partial coverage; downstream metrics (Phase 6) flag the gap.
+    """
+    from src.backtest.models import DataQualityStatus
+    from src.db.models import BacktestDecisionRow, BacktestSnapshotRow
+
+    snapshot_rows = (
+        (await db.execute(select(BacktestSnapshotRow).where(BacktestSnapshotRow.run_id == run_id)))
+        .scalars()
+        .all()
+    )
+
+    written = 0
+    for snap in snapshot_rows:
+        existing = await db.scalar(
+            select(BacktestDecisionRow.id).where(
+                BacktestDecisionRow.snapshot_id == snap.id,
+                BacktestDecisionRow.run_id == run_id,
+            )
+        )
+        if existing is not None:
+            continue
+
+        # SQLite stores `data_quality` as `dict[str, str]`; convert the values
+        # back to the enum so the payload type-checks against the Pydantic model.
+        quality = {
+            k: DataQualityStatus(v) if not isinstance(v, DataQualityStatus) else v
+            for k, v in (snap.data_quality or {}).items()
+        }
+        snapshot_payload = BacktestSnapshotPayload(
+            id=snap.id,
+            run_id=snap.run_id,
+            ticker=snap.ticker,
+            as_of_date=snap.as_of_date,
+            decision_input=snap.decision_input,
+            data_quality=quality,
+            built_at=snap.built_at,
+        )
+
+        try:
+            decision_payload = await replay_snapshot(
+                snapshot_payload, snap.id, weights_override=weights_override
+            )
+        except Exception as exc:  # noqa: BLE001 — per-snapshot resilience
+            logger.error(
+                "replay_snapshot_failed",
+                run_id=str(run_id),
+                snapshot_id=str(snap.id),
+                ticker=snap.ticker,
+                as_of=str(snap.as_of_date),
+                exc=str(exc)[:200],
+            )
+            continue
+
+        db.add(
+            BacktestDecisionRow(
+                id=decision_payload.id or uuid.uuid4(),
+                snapshot_id=decision_payload.snapshot_id,
+                run_id=decision_payload.run_id,
+                ticker=decision_payload.ticker,
+                as_of_date=decision_payload.as_of_date,
+                layer1_score=decision_payload.layer1_score,
+                layer2_score=decision_payload.layer2_score,
+                layer3_score=decision_payload.layer3_score,
+                total_score=decision_payload.total_score,
+                action=decision_payload.action,
+                pillars=decision_payload.pillars,
+                decided_at=decision_payload.decided_at,
+            )
+        )
+        await db.flush()
+        written += 1
+
+    await db.commit()
+    return written
+
+
+__all__ = ["replay_run", "replay_snapshot"]
