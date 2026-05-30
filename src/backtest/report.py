@@ -39,7 +39,7 @@ def write_summary_json(report: EdgeReport, path: Path) -> None:
         "metadata": dict(report.metadata),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, default=str))
+    path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
 
 
 def write_weights_suggestion_yaml(suggestion: dict[str, float], path: Path) -> None:
@@ -50,7 +50,10 @@ def write_weights_suggestion_yaml(suggestion: dict[str, float], path: Path) -> N
     ``--weights-override`` input to a follow-up backtest.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump({"layer_weights": suggestion}, sort_keys=True))
+    path.write_text(
+        yaml.safe_dump({"layer_weights": suggestion}, sort_keys=True),
+        encoding="utf-8",
+    )
 
 
 def render_markdown_report(report: EdgeReport) -> str:

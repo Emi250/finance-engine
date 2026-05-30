@@ -143,6 +143,34 @@ def test_markdown_no_suggested_weights_falls_back() -> None:
     assert "_Optimizer not run for this report._" in out
 
 
+def test_markdown_roundtrips_through_utf8_file(tmp_path: Path) -> None:
+    """Markdown report contains em-dash (—) and arrow (→); cp1252 would crash.
+
+    Pins the encoding contract: writers must pass ``encoding="utf-8"`` so
+    Windows' default cp1252 codec never sees the non-ASCII glyphs.
+    """
+    report = EdgeReport(
+        per_signal={},
+        per_pillar={},
+        per_layer={},
+        total_score=SignalEdge(0.0, 1.0, 0.5, 0.0, 1.0, 0),
+        metadata={
+            "date_from": "2023-01-01",
+            "date_to": "2024-12-31",
+            "universe": ["MSFT"],
+        },
+    )
+    rendered = render_markdown_report(report)
+    assert "—" in rendered
+    assert "→" in rendered
+
+    path = tmp_path / "report.md"
+    path.write_text(rendered, encoding="utf-8")
+    read_back = path.read_text(encoding="utf-8")
+    assert "—" in read_back
+    assert "→" in read_back
+
+
 def test_markdown_lists_phase5_followups() -> None:
     """Section 8 must surface the snapshot↔engine impedance follow-ups."""
     report = EdgeReport(

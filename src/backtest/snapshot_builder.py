@@ -35,6 +35,7 @@ from src.backtest.pit_sources import (
     SecEdgarPIT,
     YFinancePIT,
 )
+from src.backtest.weights_config import DEFAULT_WEIGHTS_VERSION, WeightsConfig
 from src.config import settings
 from src.decisions.version import get_app_version
 
@@ -197,16 +198,26 @@ async def ingest_run(
     pit_bundle_factory: Callable[[PITHorizon], PITBundle],
     db: AsyncSession,
     resume_run_id: UUID | None = None,
+    weights_config: WeightsConfig | None = None,
 ) -> BacktestRunMeta:
     """Pass 1: build and persist snapshots for the whole grid.
 
     Idempotent: for each `(run_id, ticker, as_of_date)` we look up the
     unique constraint before doing any source work. Rate-limit
     interruptions resume cleanly when called again with `resume_run_id`.
+
+    ``weights_version`` is set to ``weights_config.stable_hash()`` when a
+    parsed override is supplied, otherwise ``DEFAULT_WEIGHTS_VERSION``
+    ("live-default"). This keeps the audit column deterministic (a hash,
+    never a filesystem path).
     """
     from src.db.models import BacktestRunRow, BacktestSnapshotRow
 
     grid = generate_grid_dates(spec.date_from, spec.date_to, spec.cadence)
+
+    weights_version = (
+        weights_config.stable_hash() if weights_config is not None else DEFAULT_WEIGHTS_VERSION
+    )
 
     if resume_run_id is None:
         run_row = BacktestRunRow(
@@ -215,7 +226,7 @@ async def ingest_run(
             date_to=spec.date_to,
             cadence=spec.cadence.value,
             universe=list(spec.universe),
-            weights_version=spec.weights_override_path or "live-default",
+            weights_version=weights_version,
             engine_version=get_app_version(),
             status=BacktestRunStatus.RUNNING.value,
         )

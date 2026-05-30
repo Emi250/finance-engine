@@ -19,6 +19,7 @@ Notes:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -185,7 +186,7 @@ def run(
     wcfg = load_weights_config(weights_path) if weights_path else None
 
     async def _all() -> None:
-        rid = await _do_ingest(spec)
+        rid = await _do_ingest(spec, weights_config=wcfg)
         await _do_replay(rid, weights_override=wcfg)
         await _do_evaluate(rid)
         click.echo(f"run_id={rid}")
@@ -257,6 +258,7 @@ async def _do_ingest(
     spec: BacktestRunSpec,
     *,
     resume_run_id: UUID | None = None,
+    weights_config: WeightsConfig | None = None,
 ) -> UUID:
     from src.backtest.snapshot_builder import ingest_run
     from src.db.session import session_scope
@@ -268,6 +270,7 @@ async def _do_ingest(
             pit_bundle_factory=factory,
             db=db,
             resume_run_id=resume_run_id,
+            weights_config=weights_config,
         )
         return meta.id
 
@@ -335,6 +338,35 @@ def _build_layer_scores_frame(rows: list[Any]) -> tuple[pl.DataFrame, np.ndarray
     return frame, np.asarray(forward, dtype=float)
 
 
+async def _enrich_metadata_from_run_row(
+    edge: Any,
+    run_id: UUID,
+    db: Any,
+    *,
+    extra: dict[str, Any] | None = None,
+) -> Any:
+    """Inject persisted run-row fields (and optional extras) into ``edge.metadata``.
+
+    ``EdgeReport`` is a frozen dataclass, so we rebuild it via
+    ``dataclasses.replace``. ``analyze_run`` only populates ``run_id``,
+    ``forward_window``, and ``n_rows`` — without this, Section 1 of the
+    rendered markdown reads ``None → None`` / ``weights_version: None``.
+    """
+    from src.db.models import BacktestRunRow
+
+    run_row = await db.get(BacktestRunRow, run_id)
+    enriched: dict[str, Any] = dict(edge.metadata)
+    if run_row is not None:
+        enriched["date_from"] = run_row.date_from.isoformat()
+        enriched["date_to"] = run_row.date_to.isoformat()
+        enriched["universe"] = list(run_row.universe)
+        enriched["weights_version"] = run_row.weights_version
+        enriched["engine_version"] = run_row.engine_version
+    if extra:
+        enriched.update(extra)
+    return dataclasses.replace(edge, metadata=enriched)
+
+
 async def _do_calibrate(
     run_id: UUID,
     *,
@@ -342,7 +374,11 @@ async def _do_calibrate(
     optimize: bool,
 ) -> None:
     from src.backtest.calibration import analyze_run, suggest_weights_grid
-    from src.backtest.report import write_summary_json, write_weights_suggestion_yaml
+    from src.backtest.report import (
+        render_markdown_report,
+        write_summary_json,
+        write_weights_suggestion_yaml,
+    )
     from src.db.models import BacktestDecisionRow, BacktestOutcomeRow
     from src.db.session import session_scope
 
@@ -386,6 +422,19 @@ async def _do_calibrate(
         suggestion = suggest_weights_grid(scores, forward, bands, step=0.05)
         write_weights_suggestion_yaml(suggestion, out_dir / "weights_suggested.yaml")
 
+        # Surface the suggestion immediately: enrich metadata and render
+        # report.md alongside summary.json + weights_suggested.yaml so
+        # Section 7 reflects what the optimizer chose.
+        enriched_edge = await _enrich_metadata_from_run_row(
+            edge,
+            run_id,
+            db,
+            extra={"suggested_weights": suggestion},
+        )
+        report_path = out_dir / "report.md"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(render_markdown_report(enriched_edge), encoding="utf-8")
+
 
 async def _do_report(run_id: UUID, output: Path) -> None:
     from src.backtest.calibration import analyze_run
@@ -394,8 +443,9 @@ async def _do_report(run_id: UUID, output: Path) -> None:
 
     async with session_scope() as db:
         edge = await analyze_run(run_id, db=db)
+        enriched_edge = await _enrich_metadata_from_run_row(edge, run_id, db)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(render_markdown_report(edge))
+    output.write_text(render_markdown_report(enriched_edge), encoding="utf-8")
 
 
 if __name__ == "__main__":
