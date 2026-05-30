@@ -21,6 +21,7 @@ from uuid import UUID
 import numpy as np
 import polars as pl
 from scipy.stats import spearmanr
+from sklearn.linear_model import Ridge
 from sqlalchemy import select
 
 if TYPE_CHECKING:
@@ -461,3 +462,27 @@ def suggest_weights_grid(
         return dict.fromkeys(keys, 1.0 / n)
 
     return {k: float(w) for k, w in zip(keys, best_combo, strict=True)}
+
+
+def suggest_weights_ridge(
+    X: np.ndarray,
+    y: np.ndarray,
+    names: list[str],
+    alpha: float = 1.0,
+) -> dict[str, float]:
+    """Ridge-regression weight suggestion with non-negativity + normalization.
+
+    Fits ``Ridge(alpha=alpha, positive=True, fit_intercept=False)`` on
+    ``(X, y)``. Coefficients are clamped at 0 and normalized to sum to
+    1.0. When all clamped coefficients are zero, returns a uniform
+    fallback.
+    """
+    model = Ridge(alpha=alpha, positive=True, fit_intercept=False, solver="lbfgs")
+    model.fit(X, y)
+    coefs = np.maximum(np.asarray(model.coef_, dtype=float), 0.0)
+    total = float(coefs.sum())
+    n = len(names)
+    if total == 0.0:
+        return dict.fromkeys(names, 1.0 / n)
+    normalized = coefs / total
+    return {name: float(w) for name, w in zip(names, normalized, strict=True)}
