@@ -29,13 +29,13 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    Uuid,
     func,
     text,
 )
 from sqlalchemy import Enum as SAEnum
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
-from sqlalchemy.types import CHAR
 
 # JSONB stays JSONB on Postgres (prod), but falls back to JSON on SQLite so the
 # test fixture can run `Base.metadata.create_all` on an in-memory DB without
@@ -47,10 +47,11 @@ _JSONB = JSONB().with_variant(JSON(), "sqlite")
 # variant keeps prod on BIGINT while letting the test fixture roll forward ids.
 _BIGINT_AUTOINC = BigInteger().with_variant(Integer(), "sqlite")
 
-# UUID is native on Postgres; on SQLite we serialize as a 36-char string so the
-# test fixture still round-trips uuid.UUID values. `as_uuid=True` on the PG side
-# keeps Mapped[uuid.UUID] typing accurate.
-_UUID = UUID(as_uuid=True).with_variant(CHAR(36), "sqlite")
+# UUID is native on Postgres; on SQLite we round-trip via CHAR(36) using
+# SQLAlchemy 2.0's cross-dialect `Uuid` type, which converts uuid.UUID ↔ str
+# transparently so the test fixture can use sqlite+aiosqlite without any
+# manual TypeDecorator. Postgres still uses the native `UUID` representation.
+_UUID = Uuid(as_uuid=True).with_variant(UUID(as_uuid=True), "postgresql")
 
 
 class Base(DeclarativeBase):

@@ -7,15 +7,22 @@ that Pass 2 will feed back through `compute_decision()`.
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import structlog
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.backtest.models import (
     BacktestCadence,
+    BacktestRunMeta,
+    BacktestRunSpec,
+    BacktestRunStatus,
     BacktestSnapshotPayload,
     DataQualityStatus,
 )
@@ -29,8 +36,25 @@ from src.backtest.pit_sources import (
     YFinancePIT,
 )
 from src.config import settings
+from src.decisions.version import get_app_version
 
 logger = structlog.get_logger(__name__)
+
+
+def _json_safe(obj: Any) -> Any:
+    """Recursively convert date/datetime values to ISO strings so the
+    snapshot's `decision_input` round-trips through SQLite's JSON column
+    (Postgres JSONB handles this natively, but the test fixture is SQLite).
+    """
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    if isinstance(obj, date):
+        return obj.isoformat()
+    if isinstance(obj, dict):
+        return {k: _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_json_safe(v) for v in obj]
+    return obj
 
 
 def generate_grid_dates(
@@ -164,4 +188,94 @@ async def build_snapshot(
         decision_input=decision_input,
         data_quality=quality,
         built_at=datetime.now(UTC),
+    )
+
+
+async def ingest_run(
+    spec: BacktestRunSpec,
+    *,
+    pit_bundle_factory: Callable[[PITHorizon], PITBundle],
+    db: AsyncSession,
+    resume_run_id: UUID | None = None,
+) -> BacktestRunMeta:
+    """Pass 1: build and persist snapshots for the whole grid.
+
+    Idempotent: for each `(run_id, ticker, as_of_date)` we look up the
+    unique constraint before doing any source work. Rate-limit
+    interruptions resume cleanly when called again with `resume_run_id`.
+    """
+    from src.db.models import BacktestRunRow, BacktestSnapshotRow
+
+    grid = generate_grid_dates(spec.date_from, spec.date_to, spec.cadence)
+
+    if resume_run_id is None:
+        run_row = BacktestRunRow(
+            started_at=datetime.now(UTC),
+            date_from=spec.date_from,
+            date_to=spec.date_to,
+            cadence=spec.cadence.value,
+            universe=list(spec.universe),
+            weights_version=spec.weights_override_path or "live-default",
+            engine_version=get_app_version(),
+            status=BacktestRunStatus.RUNNING.value,
+        )
+        db.add(run_row)
+        await db.flush()
+    else:
+        fetched = await db.get(BacktestRunRow, resume_run_id)
+        if fetched is None:
+            raise ValueError(f"resume_run_id {resume_run_id} not found")
+        run_row = fetched
+
+    for as_of in grid:
+        bundle = pit_bundle_factory(PITHorizon(as_of_date=as_of))
+        for ticker in spec.universe:
+            existing = await db.scalar(
+                select(BacktestSnapshotRow.id).where(
+                    BacktestSnapshotRow.run_id == run_row.id,
+                    BacktestSnapshotRow.ticker == ticker,
+                    BacktestSnapshotRow.as_of_date == as_of,
+                )
+            )
+            if existing is not None:
+                continue
+            try:
+                payload = await build_snapshot(run_row.id, ticker, bundle)
+            except Exception as exc:  # noqa: BLE001 - per-snapshot resilience
+                logger.error(
+                    "snapshot_build_failed",
+                    ticker=ticker,
+                    as_of=str(as_of),
+                    exc=str(exc),
+                )
+                continue
+            db.add(
+                BacktestSnapshotRow(
+                    id=payload.id or uuid.uuid4(),
+                    run_id=run_row.id,
+                    ticker=payload.ticker,
+                    as_of_date=payload.as_of_date,
+                    decision_input=_json_safe(payload.decision_input),
+                    data_quality={k: v.value for k, v in payload.data_quality.items()},
+                    built_at=payload.built_at,
+                )
+            )
+            await db.flush()
+
+    run_row.finished_at = datetime.now(UTC)
+    run_row.status = BacktestRunStatus.COMPLETED.value
+    await db.commit()
+
+    return BacktestRunMeta(
+        id=run_row.id,
+        started_at=run_row.started_at,
+        finished_at=run_row.finished_at,
+        date_from=run_row.date_from,
+        date_to=run_row.date_to,
+        cadence=BacktestCadence(run_row.cadence),
+        universe=run_row.universe,
+        weights_version=run_row.weights_version,
+        engine_version=run_row.engine_version,
+        status=BacktestRunStatus.COMPLETED,
+        notes=run_row.notes,
     )
