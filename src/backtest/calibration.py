@@ -13,6 +13,7 @@ callers can render incomplete panels gracefully.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import date
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -144,52 +145,17 @@ def _is_stub_or_missing(status: Any) -> bool:
     return isinstance(status, str) and status in {"stub", "missing"}
 
 
-async def analyze_run(
-    run_id: UUID,
+def _build_edge_report(
+    rows: list[Any],
     *,
-    db: AsyncSession,
-    forward_window: int = 60,
+    metadata: dict[str, object],
 ) -> EdgeReport:
-    """Join backtest decisions ⨝ outcomes(window=forward_window) and build EdgeReport.
+    """Compute the full EdgeReport panel from a list of joined rows.
 
-    Per-signal: pulled from ``BacktestSnapshotRow.decision_input``; coverage
-      counts rows where ``data_quality[signal]`` is neither ``stub`` nor
-      ``missing`` AND the value is numeric.
-    Per-pillar: pulled from ``BacktestDecisionRow.pillars`` (a dict
-      ``{layer_name: [{pillar, score, metadata}, ...]}``); coverage counts
-      rows where the pillar appears with ``metadata.status != "stub"``.
-    Per-layer: ``dec.layer1_score / layer2_score / layer3_score`` —
-      always present (coverage 1.0).
-    Total: ``dec.total_score`` — always present (coverage 1.0).
-
-    Forward return for IC is alpha (``ticker_return - spy_return``).
-    Gracefully returns ``SignalEdge(nan, ...)`` when samples are sparse —
-    callers can render incomplete panels.
+    ``rows`` is a list of ``(BacktestDecisionRow, BacktestSnapshotRow,
+    BacktestOutcomeRow)`` tuples (or row objects supporting the same
+    tuple unpacking).
     """
-    from src.db.models import (
-        BacktestDecisionRow,
-        BacktestOutcomeRow,
-        BacktestSnapshotRow,
-    )
-
-    rows = (
-        await db.execute(
-            select(BacktestDecisionRow, BacktestSnapshotRow, BacktestOutcomeRow)
-            .join(
-                BacktestSnapshotRow,
-                BacktestDecisionRow.snapshot_id == BacktestSnapshotRow.id,
-            )
-            .join(
-                BacktestOutcomeRow,
-                BacktestOutcomeRow.decision_id == BacktestDecisionRow.id,
-            )
-            .where(
-                BacktestDecisionRow.run_id == run_id,
-                BacktestOutcomeRow.window_days == forward_window,
-            )
-        )
-    ).all()
-
     n_rows = len(rows)
 
     # ----- per_signal -----
@@ -297,14 +263,149 @@ async def analyze_run(
     if n_rows == 0:
         total_edge = _NAN_EDGE
 
+    md = dict(metadata)
+    md.setdefault("n_rows", n_rows)
     return EdgeReport(
         per_signal=per_signal,
         per_pillar=per_pillar,
         per_layer=per_layer,
         total_score=total_edge,
+        metadata=md,
+    )
+
+
+async def _fetch_joined_rows(
+    run_id: UUID,
+    *,
+    db: AsyncSession,
+    forward_window: int,
+) -> list[Any]:
+    from src.db.models import (
+        BacktestDecisionRow,
+        BacktestOutcomeRow,
+        BacktestSnapshotRow,
+    )
+
+    return list(
+        (
+            await db.execute(
+                select(BacktestDecisionRow, BacktestSnapshotRow, BacktestOutcomeRow)
+                .join(
+                    BacktestSnapshotRow,
+                    BacktestDecisionRow.snapshot_id == BacktestSnapshotRow.id,
+                )
+                .join(
+                    BacktestOutcomeRow,
+                    BacktestOutcomeRow.decision_id == BacktestDecisionRow.id,
+                )
+                .where(
+                    BacktestDecisionRow.run_id == run_id,
+                    BacktestOutcomeRow.window_days == forward_window,
+                )
+            )
+        ).all()
+    )
+
+
+async def analyze_run(
+    run_id: UUID,
+    *,
+    db: AsyncSession,
+    forward_window: int = 60,
+    train_test_split: bool = False,
+    train_frac: float = 0.7,
+) -> EdgeReport:
+    """Join backtest decisions ⨝ outcomes(window=forward_window) and build EdgeReport.
+
+    Per-signal: pulled from ``BacktestSnapshotRow.decision_input``; coverage
+      counts rows where ``data_quality[signal]`` is neither ``stub`` nor
+      ``missing`` AND the value is numeric.
+    Per-pillar: pulled from ``BacktestDecisionRow.pillars`` (a dict
+      ``{layer_name: [{pillar, score, metadata}, ...]}``); coverage counts
+      rows where the pillar appears with ``metadata.status != "stub"``.
+    Per-layer: ``dec.layer1_score / layer2_score / layer3_score`` —
+      always present (coverage 1.0).
+    Total: ``dec.total_score`` — always present (coverage 1.0).
+
+    Forward return for IC is alpha (``ticker_return - spy_return``).
+    Gracefully returns ``SignalEdge(nan, ...)`` when samples are sparse —
+    callers can render incomplete panels.
+
+    When ``train_test_split=True``, two additional reports built from
+    temporal-split slices (by ``as_of_date``) are attached to the returned
+    report's metadata under ``"train_report"`` and ``"test_report"``.
+    """
+    rows = await _fetch_joined_rows(run_id, db=db, forward_window=forward_window)
+
+    metadata: dict[str, object] = {
+        "run_id": str(run_id),
+        "forward_window": forward_window,
+        "n_rows": len(rows),
+    }
+
+    if not train_test_split or not rows:
+        return _build_edge_report(rows, metadata=metadata)
+
+    # Temporal split by as_of_date — the same date lands entirely on one side.
+    as_of_dates = sorted({row[0].as_of_date for row in rows})
+    train_dates, test_dates = temporal_split(as_of_dates, train_frac=train_frac)
+    train_set = set(train_dates)
+    test_set = set(test_dates)
+
+    train_rows = [r for r in rows if r[0].as_of_date in train_set]
+    test_rows = [r for r in rows if r[0].as_of_date in test_set]
+
+    train_report = _build_edge_report(
+        train_rows,
         metadata={
             "run_id": str(run_id),
             "forward_window": forward_window,
-            "n_rows": n_rows,
+            "split": "train",
+            "n_rows": len(train_rows),
         },
     )
+    test_report = _build_edge_report(
+        test_rows,
+        metadata={
+            "run_id": str(run_id),
+            "forward_window": forward_window,
+            "split": "test",
+            "n_rows": len(test_rows),
+        },
+    )
+    metadata["train_report"] = train_report
+    metadata["test_report"] = test_report
+    metadata["train_frac"] = train_frac
+
+    return _build_edge_report(rows, metadata=metadata)
+
+
+# ----- Task 7.4: temporal split + stability -----
+
+
+def temporal_split(dates: list[date], train_frac: float = 0.7) -> tuple[list[date], list[date]]:
+    """Sort ``dates`` ascending and split into (train, test) by ``train_frac``.
+
+    ``train_frac=0.7`` puts the first 70% (rounded down) of unique sorted
+    dates in train, the remainder in test. Preserves duplicates within
+    each side.
+    """
+    sorted_d = sorted(dates)
+    n_train = int(len(sorted_d) * train_frac)
+    return sorted_d[:n_train], sorted_d[n_train:]
+
+
+def is_unstable(ic_series: list[float], ratio_threshold: float = 1.5) -> bool:
+    """Flag a signal as unstable if ``std / |mean| > ratio_threshold``.
+
+    Empty / all-NaN series → unstable (True).
+    Mean of zero → unstable (True) — the ratio is undefined and an IC
+    that averages exactly zero across windows has no usable edge.
+    """
+    arr = np.array([x for x in ic_series if not np.isnan(x)], dtype=float)
+    if arr.size < 1:
+        return True
+    mean = float(arr.mean())
+    if mean == 0.0:
+        return True
+    return float(arr.std() / abs(mean)) > ratio_threshold

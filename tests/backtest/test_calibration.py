@@ -14,6 +14,8 @@ from src.backtest.calibration import (
     decile_lift,
     hit_rate_by_sign,
     information_coefficient,
+    is_unstable,
+    temporal_split,
 )
 
 
@@ -201,3 +203,55 @@ async def test_analyze_run_handles_empty_run(db_session) -> None:  # type: ignor
     assert report.per_pillar == {}
     assert np.isnan(report.total_score.ic)
     assert report.metadata["n_rows"] == 0
+
+
+# ----- Task 7.4: temporal split + stability -----
+
+
+def test_split_70_30() -> None:
+    dates = [date(2024, m, 1) for m in range(1, 11)]
+    train, test = temporal_split(dates, train_frac=0.7)
+    assert len(train) == 7
+    assert len(test) == 3
+    assert max(train) < min(test)
+
+
+def test_stability_flags_unstable_signal() -> None:
+    # mean ≈ 0.01, std ≈ 0.05 → std/|mean| = 5 > 1.5 → unstable.
+    ic_series = [0.05, -0.04, 0.06, -0.03]
+    assert is_unstable(ic_series, ratio_threshold=1.5)
+
+
+def test_stability_passes_stable_signal() -> None:
+    # mean ≈ 0.10, std small → ratio < 1.5 → stable.
+    ic_series = [0.10, 0.11, 0.09, 0.12, 0.08]
+    assert not is_unstable(ic_series, ratio_threshold=1.5)
+
+
+def test_stability_empty_series_is_unstable() -> None:
+    assert is_unstable([], ratio_threshold=1.5)
+    assert is_unstable([float("nan"), float("nan")], ratio_threshold=1.5)
+
+
+def test_stability_zero_mean_is_unstable() -> None:
+    assert is_unstable([0.1, -0.1, 0.1, -0.1], ratio_threshold=1.5)
+
+
+@pytest.mark.asyncio
+async def test_analyze_run_with_train_test_split(  # type: ignore[no-untyped-def]
+    db_session, run_with_outcomes: UUID
+) -> None:
+    report = await analyze_run(
+        run_with_outcomes, db=db_session, train_test_split=True, train_frac=0.7
+    )
+    assert "train_report" in report.metadata
+    assert "test_report" in report.metadata
+    train_report = report.metadata["train_report"]
+    test_report = report.metadata["test_report"]
+    assert isinstance(train_report, EdgeReport)
+    assert isinstance(test_report, EdgeReport)
+    # 40 unique as_of_dates → 28 train + 12 test.
+    assert train_report.metadata["n_rows"] == 28
+    assert test_report.metadata["n_rows"] == 12
+    # Combined full report still has all 40 rows.
+    assert report.metadata["n_rows"] == 40
