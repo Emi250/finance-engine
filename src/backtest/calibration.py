@@ -14,10 +14,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date
+from itertools import product
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import numpy as np
+import polars as pl
 from scipy.stats import spearmanr
 from sqlalchemy import select
 
@@ -409,3 +411,53 @@ def is_unstable(ic_series: list[float], ratio_threshold: float = 1.5) -> bool:
     if mean == 0.0:
         return True
     return float(arr.std() / abs(mean)) > ratio_threshold
+
+
+# ----- Phase 8: weight optimizers -----
+
+
+def suggest_weights_grid(
+    scores: pl.DataFrame,
+    forward: np.ndarray,
+    bands: dict[str, tuple[float, float]],
+    step: float = 0.05,
+) -> dict[str, float]:
+    """Constrained grid search over per-layer weights, maximizing IC.
+
+    For each key ``k`` in ``bands``, enumerates weights on
+    ``np.arange(lo, hi+step, step)``. Only combinations whose weights
+    sum to 1.0 (within 1e-6) are evaluated. The combined score is
+    computed as ``sum(scores[f"{k}_score"] * w)`` and ranked by
+    Spearman IC against ``forward``. Returns the combo with highest IC.
+
+    Returns a dict mapping each key to its chosen weight. When no valid
+    combination yields a finite IC, falls back to a uniform allocation.
+    """
+    keys = list(bands.keys())
+    if not keys:
+        return {}
+
+    grids = [np.arange(lo, hi + step, step) for lo, hi in bands.values()]
+    score_arrays = [scores[f"{k}_score"].to_numpy().astype(float) for k in keys]
+
+    best_ic = -np.inf
+    best_combo: tuple[float, ...] | None = None
+
+    for combo in product(*grids):
+        if abs(sum(combo) - 1.0) > 1e-6:
+            continue
+        total = np.zeros_like(forward, dtype=float)
+        for arr, w in zip(score_arrays, combo, strict=True):
+            total = total + arr * float(w)
+        ic, _ = information_coefficient(total, forward)
+        if np.isnan(ic):
+            continue
+        if ic > best_ic:
+            best_ic = ic
+            best_combo = combo
+
+    if best_combo is None:
+        n = len(keys)
+        return dict.fromkeys(keys, 1.0 / n)
+
+    return {k: float(w) for k, w in zip(keys, best_combo, strict=True)}
